@@ -2,6 +2,7 @@ package com.gentlegiant2.textureextractor
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
@@ -43,6 +44,7 @@ class ResultActivity : Activity() {
     private lateinit var model: Button
     private lateinit var save: Button
     private lateinit var again: Button
+    private lateinit var export: Button
     private val ticker = Handler(Looper.getMainLooper())
     private var viewer: CompareView? = null
     private var result: ScanResult? = null
@@ -86,6 +88,7 @@ class ResultActivity : Activity() {
         }
         save = button("Save to gallery") { saveToGallery() }
         again = button("Merge again") { begin() }
+        export = button("Export test data") { startExport() }
         labels()
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -93,7 +96,7 @@ class ResultActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             addView(info, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(stage, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            for (row in listOf(listOf(mapButton, cropButton), listOf(model, compare), listOf(save, again)))
+            for (row in listOf(listOf(mapButton, cropButton), listOf(model, compare), listOf(save, again), listOf(export)))
                 addView(LinearLayout(context).apply {
                     for (b in row) addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -118,6 +121,7 @@ class ResultActivity : Activity() {
 
     private fun buttons(ready: Boolean, retry: Boolean) {
         for (b in listOf(mapButton, cropButton, model, compare, save)) b.isEnabled = ready
+        export.isEnabled = ready && !ExportJob.isRunning()
         again.isEnabled = retry
     }
 
@@ -178,6 +182,40 @@ class ResultActivity : Activity() {
             stage.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         buttons(ready = true, retry = true)
+    }
+
+    /** Saves a small copy of the scan for tuning the app away from the phone. */
+    private fun startExport() {
+        if (!ExportJob.start(applicationContext, dir)) {
+            Toast.makeText(this, "An export is already running", Toast.LENGTH_SHORT).show()
+            return
+        }
+        export.isEnabled = false
+        watchExport()
+    }
+
+    private fun watchExport() {
+        if (ExportJob.isRunning()) {
+            export.text = "Exporting, ${ExportJob.progress}%"
+            ticker.postDelayed({ watchExport() }, 300)
+            return
+        }
+        export.text = "Export test data"
+        export.isEnabled = viewer != null
+        val problem = ExportJob.problem
+        val files = ExportJob.files
+        AlertDialog.Builder(this)
+            .setMessage(problem ?: ("Saved ${files.size} ${if (files.size == 1) "file" else "files"}, ${ScanStore.size(ExportJob.bytes)} in total, to " +
+                "Download/Texture Extractor. They contain small copies of this scan's photos"))
+            .setPositiveButton("OK", null)
+            .apply {
+                if (problem == null) setNeutralButton("Share") { _, _ ->
+                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND_MULTIPLE).setType("application/zip")
+                        .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(files))
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share test data"))
+                }
+            }
+            .show()
     }
 
     private fun saveToGallery() {

@@ -46,6 +46,10 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     private var auto = true
     private var resumed = false
     private var problemUntil = 0L
+    private var sweeping = false
+    private var sweepFrames = 0
+    private lateinit var sweepButton: Button
+    private lateinit var autoButton: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,7 +61,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
 
         preview = TextureView(this).apply {
             surfaceTextureListener = this@ScanActivity
-            setOnClickListener { camera?.shootNow() }
+            setOnClickListener { if (!sweeping) camera?.shootNow() }
         }
         status = TextView(this).apply {
             textSize = 22f
@@ -88,7 +92,12 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             setTextColor(Color.WHITE)
             setPadding(pad, pad, pad, pad)
         }
-        val autoButton = Button(this).apply {
+        sweepButton = Button(this).apply {
+            text = "Shine sweep"
+            isEnabled = false
+            setOnClickListener { setSweep(!sweeping) }
+        }
+        autoButton = Button(this).apply {
             text = "Auto: on"
             setOnClickListener {
                 auto = !auto
@@ -102,6 +111,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         }
         val buttons = LinearLayout(this).apply {
             addView(autoButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(sweepButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.3f))
             addView(finishButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
         setContentView(LinearLayout(this).apply {
@@ -146,7 +156,28 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         }
     }
 
-    private fun stopCamera() { camera?.close(); camera = null }
+    private fun stopCamera() {
+        if (sweeping) setSweep(false)
+        camera?.close()
+        camera = null
+    }
+
+    private fun setSweep(on: Boolean) {
+        sweeping = on
+        camera?.sweep(on)
+        sweepButton.text = if (on) "End sweep" else "Shine sweep"
+        autoButton.isEnabled = !on
+        detail.visibility = if (on) View.GONE else View.VISIBLE
+        showProgress()
+    }
+
+    override fun onSweep(frames: Int, x: Double, y: Double) = runOnUiThread {
+        sweepFrames = frames
+        map.paint(x, y)
+        showProgress()
+    }
+
+    override fun onSweepEnd() = runOnUiThread { if (sweeping) setSweep(false) }
 
     override fun onStatus(message: String, distanceCm: Double?, x: Double, y: Double) = runOnUiThread {
         if (SystemClock.elapsedRealtime() < problemUntil) return@runOnUiThread
@@ -154,7 +185,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             val advice = if (it < mode.nearest) ", back up a bit" else if (it > mode.farthest) ", closer for more detail" else ""
             (if (mode == ScanMode.CLOSE) "\nabout %.1f cm".format(it) else "\nabout ${it.toInt()} cm") + advice
         } ?: ""
-        status.text = message + distance + if (tooFar(x, y)) "\nToo far from your last area. Move back a little" else ""
+        status.text = message + distance + if (!sweeping && tooFar(x, y)) "\nToo far from your last area. Move back a little" else ""
         map.move(x, y)
     }
 
@@ -189,10 +220,18 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     }
 
     private fun showProgress() {
+        map.show(shots)
+        sweepButton.isEnabled = sweeping || shots.size >= 3
+        if (sweeping) {
+            info.text = "Shine sweep: ${map.painted()}% of the scanned area, $sweepFrames frames\n" +
+                "Move slowly in lanes, about ${if (mode == ScanMode.CLOSE) "1" else "3"} cm apart, at the same height as the photos. " +
+                "Fill the map with blue, then end the sweep"
+            return
+        }
         val c = Coverage(shots, mode.step)
         info.text = "${mode.title}, ${mode.distance.toInt()} cm away: ${shots.size} shots (about ${Coverage.RECOMMENDED} recommended)\n" +
-            "Normals: ${c.normals}    Resolution: ${c.resolution}\n${c.hint}\n\nTap the picture to shoot by hand"
-        map.show(shots)
+            "Normals: ${c.normals}    Resolution: ${c.resolution}\n${c.hint}\n\n" +
+            if (sweepFrames > 0) "Sweep saved: $sweepFrames frames, ${map.painted()}% of the area" else "Tap the picture to shoot by hand"
     }
 
     /**
@@ -218,7 +257,32 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
 
         init { setBackgroundColor(0xa0000000.toInt()) }
 
-        fun show(s: List<Pair<Double, Double>>) { shots = s; invalidate() }
+        // Swept squares of half a cm (a quarter in close-up), and the part of them inside the area worth sweeping.
+        private val square = mode.brush / 3.4
+        private val swept = HashSet<Pair<Int, Int>>()
+        private val wanted = HashSet<Pair<Int, Int>>()
+        private val blue = Paint().apply { color = 0x9040a0ff.toInt() }
+
+        fun show(s: List<Pair<Double, Double>>) {
+            if (s.size != shots.size) {
+                wanted.clear()
+                // The outer edges of the photos are left out, because few photos overlap there.
+                for ((x, y) in s) for (i in cell(x - mode.halfWidth * 0.6)..cell(x + mode.halfWidth * 0.6))
+                    for (j in cell(y - mode.halfHeight * 0.6)..cell(y + mode.halfHeight * 0.6)) wanted += i to j
+            }
+            shots = s
+            invalidate()
+        }
+
+        private fun cell(v: Double) = Math.floor(v / square).toInt()
+
+        fun paint(x: Double, y: Double) {
+            for (i in cell(x - mode.brush)..cell(x + mode.brush)) for (j in cell(y - mode.brush)..cell(y + mode.brush))
+                if (hypot((i + 0.5) * square - x, (j + 0.5) * square - y) < mode.brush) swept += i to j
+            invalidate()
+        }
+
+        fun painted() = if (wanted.isEmpty()) 0 else wanted.count { it in swept } * 100 / wanted.size
         fun move(nx: Double, ny: Double) { nowX = nx; nowY = ny; invalidate() }
 
         override fun onDraw(canvas: Canvas) {
@@ -243,6 +307,8 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             while (g < viewY + reach) { canvas.drawLine(0f, py(g), width.toFloat(), py(g), grid); g += 5 }
             for ((sx, sy) in shots)
                 canvas.drawRect(px(sx - mode.halfWidth), py(sy + mode.halfHeight), px(sx + mode.halfWidth), py(sy - mode.halfHeight), patch)
+            for ((i, j) in swept)
+                canvas.drawRect(px(i * square), py((j + 1) * square), px((i + 1) * square), py(j * square), blue)
             for ((sx, sy) in shots) canvas.drawCircle(px(sx), py(sy), width / 40f, dot)
             canvas.drawRect(px(nowX - mode.halfWidth), py(nowY + mode.halfHeight), px(nowX + mode.halfWidth), py(nowY - mode.halfHeight), ring)
             canvas.drawCircle(px(nowX), py(nowY), width / 20f, ring)

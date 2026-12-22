@@ -57,6 +57,10 @@ class ScanCamera(
     interface Listener {
         fun onStatus(message: String, distanceCm: Double?, x: Double, y: Double)
         fun onShot(shots: List<Pair<Double, Double>>, detail: Bitmap)
+        /** A sweep frame was saved. frames counts all of this scan's. */
+        fun onSweep(frames: Int, x: Double, y: Double)
+        /** The sweep stopped by itself. */
+        fun onSweepEnd()
         fun onProblem(message: String)
         fun onFatal(message: String)
     }
@@ -146,6 +150,143 @@ class ScanCamera(
 
     fun shootNow() { tapped = true }
 
+    // ---- Shine sweep ----
+
+    private class SweepShot(val x: Double, val y: Double, val distance: Double?, val speed: Double, val tracked: Boolean)
+
+    private val sweepStore = Sweep(dir, rawSize.width, rawSize.height)
+    private var sweeping = false
+    private var sweepTime = 0L
+    private var sweepIso = 0
+    private var sweepWaiting = 0        // Frames asked for but not saved yet.
+    private var sweepAsked = 0L
+    private var sweepX = 0.0
+    private var sweepY = 0.0
+    private var sweepFrames = 0
+    private val sweepImages = HashMap<Long, Image>()
+    private val sweepResults = HashMap<Long, TotalCaptureResult>()
+    private var speed = 0.0             // cm per second
+    private var lastStep = 0L
+    private val filter = when (cc.get(CC.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)) {
+        1 -> intArrayOf(1, 0, 2, 1)
+        2 -> intArrayOf(1, 2, 0, 1)
+        3 -> intArrayOf(2, 1, 1, 0)
+        else -> intArrayOf(0, 1, 1, 2)
+    }
+
+    /** Turns the sweep on or off. It needs at least one saved photo, which sets the exposure and creates the folder. */
+    fun sweep(on: Boolean) {
+        handler.post {
+            if (closed || on == sweeping) return@post
+            if (on && (exposure == 0L || !dir.exists())) { listener.onSweepEnd(); return@post }
+            if (on) {
+                // Four times darker than the photos, so reflections are not blown out, and short against motion blur.
+                val total = exposure.toDouble() * iso / 4
+                val isoRange = cc.get(CC.SENSOR_INFO_SENSITIVITY_RANGE)!!
+                sweepTime = minOf(2_000_000L, exposure)
+                sweepIso = isoRange.clamp((total / sweepTime).toInt())
+                if (total / sweepTime < isoRange.lower) sweepTime = cc.get(CC.SENSOR_INFO_EXPOSURE_TIME_RANGE)!!.clamp((total / isoRange.lower).toLong())
+                sweepX = 1e9
+                saver.execute {
+                    val n = try { sweepStore.prepare() } catch (e: Exception) { -1 }
+                    handler.post {
+                        if (n < 0) { listener.onProblem("Could not save the sweep"); listener.onSweepEnd() }
+                        else { sweepFrames = n; sweeping = true }
+                    }
+                }
+            } else endSweep()
+        }
+    }
+
+    private fun endSweep() {
+        sweeping = false
+        // The sweep moved the phone, so the next photo does not have to wait for more movement.
+        shotHere = false
+        tapped = false
+        dropUnmatched()
+    }
+
+    private fun dropUnmatched() {
+        sweepImages.values.forEach { it.close() }
+        sweepImages.clear()
+        sweepResults.clear()
+        sweepWaiting = 0
+    }
+
+    private fun sweepStep(r: TotalCaptureResult, now: Long, wrongLens: Boolean) {
+        val full = sweepFrames >= Sweep.MOST
+        if (full || dirFreeBytes() < MIN_FREE_BYTES / 2) {
+            endSweep()
+            listener.onProblem(if (full) "That's plenty of sweep frames" else "Storage is almost full, sweep stopped")
+            listener.onSweepEnd()
+            return
+        }
+        listener.onStatus(when {
+            wrongLens -> "Phone switched lens. Back up a little"
+            !tracker.locked -> "Lost track. Slow down"
+            speed > mode.distance * 0.8 -> "Slower"
+            else -> "Sweeping"
+        }, distance, originX, originY)
+        if (now - sweepAsked > 1500 && sweepWaiting > 0) dropUnmatched()
+        val far = hypot(originX - sweepX, originY - sweepY) > mode.brush * 0.45
+        if (wrongLens || sweepWaiting >= 3 || !(far || (!tracker.locked && now - sweepAsked > 250))) return
+        val shot = SweepShot(originX, originY, distance, speed, tracker.locked)
+        sweepX = originX
+        sweepY = originY
+        sweepAsked = now
+        sweepWaiting++
+        session!!.capture(rawRequest(shot, CameraMetadata.FLASH_MODE_TORCH, sweepTime, sweepIso), object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(s: CameraCaptureSession, q: CaptureRequest, res: TotalCaptureResult) {
+                val t = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                if (sweeping && !closed) { sweepResults[t] = res; matchSweep(t) }
+            }
+            override fun onCaptureFailed(s: CameraCaptureSession, q: CaptureRequest, f: CaptureFailure) {
+                sweepWaiting = max(0, sweepWaiting - 1)
+            }
+        }, handler)
+    }
+
+    private fun matchSweep(t: Long) {
+        if (t !in sweepImages || t !in sweepResults) return
+        val image = sweepImages.remove(t)!!
+        val r = sweepResults.remove(t)!!
+        val shot = r.request.tag as SweepShot
+        saver.execute {
+            var blown = -1f
+            var problem: String? = null
+            try {
+                val plane = image.planes[0]
+                val out = ByteArray(sweepStore.bytes)
+                blown = NativeShrink.sweep(plane.buffer, plane.rowStride, rawSize.width, rawSize.height, filter, blackLevels, white.toFloat(), out)
+                check(blown >= 0) { "unexpected picture format" }
+                sweepStore.add(out, JSONObject()
+                    .put("timestamp_ns", t).put("x_cm", shot.x).put("y_cm", shot.y)
+                    .put("distance_cm", shot.distance ?: JSONObject.NULL)
+                    .put("speed_cm_s", shot.speed).put("tracked", shot.tracked)
+                    .put("exposure_ns", r.get(CaptureResult.SENSOR_EXPOSURE_TIME))
+                    .put("iso", r.get(CaptureResult.SENSOR_SENSITIVITY))
+                    .put("focus_diopters", r.get(CaptureResult.LENS_FOCUS_DISTANCE)?.toDouble())
+                    .put("flash_state", r.get(CaptureResult.FLASH_STATE))
+                    .put("blown", blown.toDouble()))
+            } catch (e: Exception) {
+                problem = "Could not save the sweep: ${e.message ?: e}"
+            } finally {
+                image.close()
+            }
+            handler.post {
+                if (closed) return@post
+                sweepWaiting = max(0, sweepWaiting - 1)
+                if (problem != null) {
+                    if (sweeping) { endSweep(); listener.onProblem(problem); listener.onSweepEnd() }
+                    return@post
+                }
+                sweepFrames++
+                if (blown > 0.03f && sweepIso > cc.get(CC.SENSOR_INFO_SENSITIVITY_RANGE)!!.lower * 2) sweepIso /= 2
+                listener.onSweep(sweepFrames, shot.x, shot.y)
+            }
+        }
+    }
+
     /** The rear camera, other than the main one, that focuses closest and can shoot RAW. */
     private fun findCloseLens(): String = manager.cameraIdList.filter { it != "0" }.mapNotNull {
         val c = manager.getCameraCharacteristics(it)
@@ -202,6 +343,7 @@ class ScanCamera(
             try { device?.close() } catch (_: Exception) { }
             burst?.images?.values?.forEach { it.close() }
             burst = null
+            dropUnmatched()
             smallReader.close()
             // Frames still being written must outlive the camera, so the RAW reader closes last.
             saver.execute { rawReader.close() }
@@ -293,6 +435,9 @@ class ScanCamera(
         val cmPerPx = (distance ?: mode.distance) / (focalPx / rawSize.width * Tracker.W)
         originX += (tracker.y - lastTrackY) * cmPerPx
         originY += (tracker.x - lastTrackX) * cmPerPx
+        val moving = hypot(tracker.x - lastTrackX, tracker.y - lastTrackY) * cmPerPx * 1000 / (now - lastStep).coerceIn(5L, 1000L)
+        speed += (moving - speed) * 0.3
+        lastStep = now
         lastTrackX = tracker.x
         lastTrackY = tracker.y
 
@@ -312,6 +457,7 @@ class ScanCamera(
 
         val lens = r.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
         val wrongLens = mainLens != null && lens != null && lens != mainLens
+        if (sweeping) { sweepStep(r, now, wrongLens); return }
         val message = when {
             phase == Phase.FOCUSING -> "Focusing, hold still"
             phase == Phase.BURST -> "Shooting, hold still"
@@ -382,13 +528,8 @@ class ScanCamera(
         iso = isoRange.clamp((total / exposure).toInt())
     }
 
-    private fun shoot(r: TotalCaptureResult) {
-        if (exposure == 0L) lockExposure(r)
-        val b = Burst(focusManual, originX, originY, distance)
-        burst = b
-        phase = Phase.BURST
-
-        fun raw(tag: String, flash: Int) = device!!.createCaptureRequest(CameraDevice.TEMPLATE_MANUAL).apply {
+    private fun rawRequest(tag: Any, flash: Int, time: Long, sensitivity: Int): CaptureRequest =
+        device!!.createCaptureRequest(CameraDevice.TEMPLATE_MANUAL).apply {
             addTarget(rawReader.surface)
             setTag(tag)
             set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
@@ -399,11 +540,19 @@ class ScanCamera(
             // Same focus mode as the preview, so the focus lock carries over.
             set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f)
-            set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
-            set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+            set(CaptureRequest.SENSOR_EXPOSURE_TIME, time)
+            set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity)
             set(CaptureRequest.FLASH_MODE, flash)
             set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
         }.build()
+
+    private fun shoot(r: TotalCaptureResult) {
+        if (exposure == 0L) lockExposure(r)
+        val b = Burst(focusManual, originX, originY, distance)
+        burst = b
+        phase = Phase.BURST
+
+        fun raw(tag: String, flash: Int) = rawRequest(tag, flash, exposure, iso)
 
         val lit = raw("lit", CameraMetadata.FLASH_MODE_TORCH)
         val dark = raw("dark", CameraMetadata.FLASH_MODE_OFF)
@@ -423,6 +572,11 @@ class ScanCamera(
     private fun onRaw(reader: ImageReader) {
         val image = try { reader.acquireNextImage() } catch (e: Exception) { null } ?: return
         val b = burst
+        if (!closed && b == null && sweeping) {
+            sweepImages[image.timestamp] = image
+            matchSweep(image.timestamp)
+            return
+        }
         if (closed || b == null) { image.close(); return }
         b.images[image.timestamp] = image
         finishIfComplete(b)
@@ -533,6 +687,7 @@ class ScanCamera(
     }
 
     private val white = (cc.get(CC.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toDouble()
+    private val blackLevels = FloatArray(4) { (cc.get(CC.SENSOR_BLACK_LEVEL_PATTERN)?.getOffsetForIndex(it and 1, it shr 1) ?: 0).toFloat() }
     private val black = cc.get(CC.SENSOR_BLACK_LEVEL_PATTERN)?.let {
         (it.getOffsetForIndex(0, 0) + it.getOffsetForIndex(1, 0) + it.getOffsetForIndex(0, 1) + it.getOffsetForIndex(1, 1)) / 4.0
     } ?: 0.0

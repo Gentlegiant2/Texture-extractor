@@ -1,4 +1,5 @@
 #include "merge.h"
+#include "shrink.h"
 
 #include <android/bitmap.h>
 #include <exception>
@@ -86,4 +87,56 @@ Java_com_gentlegiant2_textureextractor_NativeMerger_maps(JNIEnv* env, jobject, j
     try { get(h)->maps((uint8_t*)pixels, info.stride, (uint16_t*)out, (uint8_t*)shine); } catch (const std::exception&) { ok = false; }
     AndroidBitmap_unlockPixels(env, bitmap);
     return ok;
+}
+
+// out needs room for sweepSize(w, h) bytes. Returns the blown out share, or -1 if something does not fit.
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_gentlegiant2_textureextractor_NativeShrink_sweep(JNIEnv* env, jobject, jobject raw, jint stride, jint w, jint h,
+                                                          jintArray filter, jfloatArray black, jfloat white, jbyteArray out) {
+    const auto* in = (const uint8_t*)env->GetDirectBufferAddress(raw);
+    if (!in || w < 8 || h < 8 || stride < 2 * w || env->GetDirectBufferCapacity(raw) < (jlong)stride * (h - 1) + 2 * w) return -1;
+    if ((size_t)env->GetArrayLength(out) < sweepSize(w, h)) return -1;
+    jint cfa[4];
+    jfloat b[4];
+    env->GetIntArrayRegion(filter, 0, 4, cfa);
+    env->GetFloatArrayRegion(black, 0, 4, b);
+    if (env->ExceptionCheck()) return -1;
+    for (int c : cfa) if (c < 0 || c > 2) return -1;
+    std::vector<uint8_t> o(sweepSize(w, h));
+    const float blown = shrinkSweep(in, stride, w, h, cfa, b, white, o.data());
+    env->SetByteArrayRegion(out, 0, (jsize)o.size(), (const jbyte*)o.data());
+    return blown;
+}
+
+// Width and height of a RAW file, or null if it cannot be read.
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_gentlegiant2_textureextractor_NativeShrink_size(JNIEnv* env, jobject, jstring path) {
+    const char* c = env->GetStringUTFChars(path, nullptr);
+    Dng r;
+    std::string error;
+    const bool ok = r.open(c, error);
+    env->ReleaseStringUTFChars(path, c);
+    if (!ok) return nullptr;
+    const jint v[2] = {r.w, r.h};
+    jintArray a = env->NewIntArray(2);
+    if (a) env->SetIntArrayRegion(a, 0, 2, v);
+    return a;
+}
+
+// bitmap must be half the size of the RAW file.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_gentlegiant2_textureextractor_NativeShrink_photo(JNIEnv* env, jobject, jstring path, jobject bitmap) {
+    const char* c = env->GetStringUTFChars(path, nullptr);
+    Dng r;
+    std::string error;
+    const bool ok = r.open(c, error);
+    env->ReleaseStringUTFChars(path, c);
+    AndroidBitmapInfo info;
+    void* pixels = nullptr;
+    if (!ok || AndroidBitmap_getInfo(env, bitmap, &info) != 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        (int)info.width != r.w / 2 || (int)info.height != r.h / 2) return JNI_FALSE;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0) return JNI_FALSE;
+    shrinkPhoto(r, (uint8_t*)pixels, info.stride);
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return JNI_TRUE;
 }

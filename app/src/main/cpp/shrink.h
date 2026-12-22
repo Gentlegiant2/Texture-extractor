@@ -1,0 +1,67 @@
+// Makes small copies of RAW pictures. No Android code here, so it can be tested on any computer.
+// Every value is stored in one byte as 255 * sqrt(level), where level runs from black (0) to white (1). The square root
+// keeps the steps below the picture's own noise. 255 is reserved for spots where the sensor was blown out.
+#pragma once
+#include "dng.h"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+inline uint8_t packLevel(float level, bool white) {
+    if (white) return 255;
+    return (uint8_t)std::min(254l, std::lround(255 * std::sqrt(std::clamp(level, 0.f, 1.f))));
+}
+
+// One sweep frame. Green is averaged over 4 x 4 RAW pixels, red and blue over 8 x 8, stored one after the other.
+inline size_t sweepSize(int w, int h) { return (size_t)(w / 4) * (h / 4) + 2 * (size_t)(w / 8) * (h / 8); }
+
+// Returns the share of green values that were blown out. cfa as in Dng, stride in bytes.
+inline float shrinkSweep(const uint8_t* raw, size_t stride, int w, int h, const int* cfa, const float* black, float white, uint8_t* out) {
+    const int gw = w / 4, gh = h / 4, cw = w / 8, ch = h / 8;
+    const float clip = white * 0.98f;
+    std::vector<float> sum[3], top[3];
+    size_t blown = 0;
+    for (int c = 0; c < 3; c++) { sum[c].resize(c == 1 ? gw : cw); top[c].resize(sum[c].size()); }
+    uint8_t* green = out;
+    uint8_t* red = out + (size_t)gw * gh;
+    uint8_t* blue = red + (size_t)cw * ch;
+    for (int y = 0; y < gh * 4; y++) {
+        if (y % 4 == 0) { std::fill(sum[1].begin(), sum[1].end(), 0.f); std::fill(top[1].begin(), top[1].end(), 0.f); }
+        if (y % 8 == 0) for (int c = 0; c < 3; c += 2) { std::fill(sum[c].begin(), sum[c].end(), 0.f); std::fill(top[c].begin(), top[c].end(), 0.f); }
+        const uint16_t* row = (const uint16_t*)(raw + y * stride);
+        for (int k = 0; k < 2; k++) {
+            const int q = (y & 1) * 2 + k, c = cfa[q], shift = c == 1 ? 2 : 3, n = (int)sum[c].size();
+            for (int i = 0; i < n; i++) for (int x = (i << shift) + k; x < (i + 1) << shift; x += 2) {
+                const float v = row[x];
+                sum[c][i] += v - black[q];
+                top[c][i] = std::max(top[c][i], v);
+            }
+        }
+        if (y % 4 == 3) for (int i = 0; i < gw; i++) {
+            const bool over = top[1][i] >= clip;
+            blown += over;
+            green[(size_t)(y / 4) * gw + i] = packLevel(sum[1][i] / 8 / (white - black[1]), over);
+        }
+        if (y % 8 == 7 && y / 8 < ch) for (int c = 0; c < 3; c += 2) for (int i = 0; i < cw; i++)
+            (c ? blue : red)[(size_t)(y / 8) * cw + i] = packLevel(sum[c][i] / 16 / (white - black[0]), top[c][i] >= clip);
+    }
+    return (float)blown / ((size_t)gw * gh);
+}
+
+// A half size RGBA copy of a RAW photo: every 2 x 2 group of RAW pixels becomes one pixel.
+inline void shrinkPhoto(const Dng& r, uint8_t* rgba, size_t stride) {
+    for (int y = 0; y < r.h / 2; y++) for (int x = 0; x < r.w / 2; x++) {
+        float sum[3] = {0, 0, 0};
+        int n[3] = {0, 0, 0};
+        bool over[3] = {false, false, false};
+        for (int q = 0; q < 4; q++) {
+            const int c = r.cfa[q], a = 2 * x + (q & 1), b = 2 * y + (q >> 1);
+            sum[c] += r.at(a, b); n[c]++;
+            over[c] |= r.raw(a, b) >= r.white * 0.98f;
+        }
+        uint8_t* o = rgba + y * stride + 4 * (size_t)x;
+        for (int c = 0; c < 3; c++) o[c] = packLevel(sum[c] / std::max(1, n[c]) / (r.white - r.black[0]), over[c]);
+        o[3] = 255;
+    }
+}

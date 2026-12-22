@@ -2,8 +2,11 @@ package com.gentlegiant2.textureextractor
 
 import android.graphics.Bitmap
 import android.os.SystemClock
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import kotlin.concurrent.thread
 
 class NativeMerger {
@@ -13,6 +16,7 @@ class NativeMerger {
     external fun progress(handle: Long): Int
     external fun prepare(handle: Long, files: Array<String>, positions: IntArray, places: DoubleArray, focal: Double): String
     external fun stats(handle: Long): DoubleArray
+    external fun maps(handle: Long, normal: Bitmap, height: ByteBuffer): Boolean
     external fun render(handle: Long, merged: Boolean, bitmap: Bitmap): Boolean
 }
 
@@ -20,9 +24,12 @@ class NativeMerger {
 object MergeJob {
     const val MERGED = "merged.jpg"
     const val SINGLE = "single.jpg"
+    const val NORMAL = "normal.png"
+    /** 16 bit heights, little endian, row by row, the same size as the normal map. */
+    const val HEIGHT = "height.r16"
     private const val MAX_POSITIONS = 40
     /** Raise this when merging improves, so older results are redone when opened. */
-    private const val ENGINE = 2
+    private const val ENGINE = 3
 
     @Volatile private var dir: File? = null
     @Volatile private var native: NativeMerger? = null
@@ -90,6 +97,18 @@ object MergeJob {
             val error = merger.prepare(handle, files.toTypedArray(), positions.toIntArray(), places.toDoubleArray(), focal)
             if (error.isNotEmpty()) return error
             val s = merger.stats(handle)
+            val mapW = s[11].toInt()
+            val mapH = s[12].toInt()
+            val normal = Bitmap.createBitmap(mapW, mapH, Bitmap.Config.ARGB_8888)
+            try {
+                val height = ByteBuffer.allocateDirect(mapW * mapH * 2)
+                if (!merger.maps(handle, normal, height)) return "Could not make the normal map"
+                FileOutputStream(File(d, HEIGHT)).channel.use { c -> while (height.hasRemaining()) c.write(height) }
+                val ok = File(d, NORMAL).outputStream().buffered().use { normal.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                if (!ok) return "Could not save the normal map"
+            } finally {
+                normal.recycle()
+            }
             val bitmap = Bitmap.createBitmap(s[3].toInt(), s[4].toInt(), Bitmap.Config.ARGB_8888)
             val merged = File(d, "$MERGED.tmp")
             val single = File(d, "$SINGLE.tmp")
@@ -102,7 +121,10 @@ object MergeJob {
                 File(d, "merge.json").writeText(JSONObject()
                     .put("positions", s[0].toInt()).put("positions_used", s[1].toInt()).put("frames_used", s[2].toInt())
                     .put("width", s[3].toInt()).put("height", s[4].toInt()).put("scale", s[5])
-                    .put("white_from_flash", s[6] > 0).put("engine", ENGINE)
+                    .put("white_from_flash", s[6] > 0)
+                    .put("crop", JSONArray(s.slice(7..10).map { it.toInt() }))
+                    .put("map_width", mapW).put("map_height", mapH)
+                    .put("height_range_mm", s[13]).put("maps_guessed", s[14] > 0).put("mm_per_map_pixel", s[15]).put("engine", ENGINE)
                     .put("seconds", (SystemClock.elapsedRealtime() - started) / 1000).toString())
                 // The merged image goes last, because its presence means the result is complete.
                 if (!single.renameTo(File(d, SINGLE)) || !merged.renameTo(File(d, MERGED))) return "Could not save the merged image"

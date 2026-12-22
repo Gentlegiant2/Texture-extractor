@@ -1,0 +1,28 @@
+#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aTangent;   // w: sign is the bitangent's direction, size how far relief may lift
+layout(location = 3) in vec2 aUv;        // In model units along the surface, so textures keep their proportions
+uniform mat4 uViewProjection;
+uniform mat3 uTurn;
+uniform vec2 uRepeat;     // Texture repeats per model unit
+uniform float uLift;      // Model units between height 0 and 1
+uniform highp sampler2D uHeight;
+out vec3 vPosition;
+out vec3 vNormal;
+out vec4 vTangent;
+out vec2 vUv;
+
+vec2 fold(vec2 t) { return 1.0 - abs(mod(t, 2.0) - 1.0); }
+
+void main() {
+    vUv = aUv * uRepeat;
+    // A blurrier level suits the mesh, which is coarser than the texture. The normal map adds the rest.
+    float h = textureLod(uHeight, fold(vUv), 2.0).r - 0.5;
+    vec3 p = uTurn * (aPosition + aNormal * h * uLift * abs(aTangent.w));
+    vPosition = p;
+    vNormal = uTurn * aNormal;
+    vTangent = vec4(uTurn * aTangent.xyz, sign(aTangent.w));
+    gl_Position = uViewProjection * vec4(p, 1.0);
+}

@@ -17,15 +17,18 @@ import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
 
-/** Zoom and pan over two images of the same size, too large to load whole. Only the visible part is read in detail. */
-class CompareView(context: Context, files: List<File>) : View(context) {
+/**
+ * Zoom and pan over several pictures of the same area. The files are too large to load whole, so only the visible part
+ * is read in detail. Pictures given as loaders are smaller, and are loaded whole when first shown.
+ */
+class CompareView(context: Context, files: List<File>, private val loaders: List<() -> Bitmap>) : View(context) {
     private class Detail(val bitmap: Bitmap, val area: Rect, val index: Int)
 
     private val worker = Executors.newSingleThreadExecutor()
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val paths = files.map { it.path }
     private val decoders = arrayOfNulls<BitmapRegionDecoder>(files.size)
-    private val overview = arrayOfNulls<Bitmap>(files.size)
+    private val overview = arrayOfNulls<Bitmap>(files.size + loaders.size)
     private var detail: Detail? = null
     private var request = 0
     private var imageW = 0
@@ -34,9 +37,16 @@ class CompareView(context: Context, files: List<File>) : View(context) {
     private var centerX = 0f
     private var centerY = 0f
 
-    /** Which of the two images is showing. */
+    /** Which picture is showing: the files first, then the loaders. */
     var index = 0
         set(value) { if (field != value) { field = value; invalidate(); load() } }
+
+    /** Only this part is shown. */
+    var bounds = Rect()
+        set(value) { if (field != value) { field = value; scale = 0f; detail = null; fit(); invalidate(); load() } }
+
+    /** Drops a loaded picture, so it is made again when next shown. */
+    fun forget(i: Int) { overview[i] = null; if (index == i) load() }
 
     init {
         worker.execute {
@@ -48,6 +58,7 @@ class CompareView(context: Context, files: List<File>) : View(context) {
                     overview[i] = small
                     imageW = d.width
                     imageH = d.height
+                    if (bounds.isEmpty) bounds = Rect(0, 0, imageW, imageH)
                     if (scale == 0f) fit()
                     invalidate()
                     load()
@@ -56,13 +67,13 @@ class CompareView(context: Context, files: List<File>) : View(context) {
         }
     }
 
-    private fun fitScale() = min(width / imageW.toFloat(), height / imageH.toFloat())
+    private fun fitScale() = min(width / bounds.width().toFloat(), height / bounds.height().toFloat())
 
     private fun fit() {
-        if (imageW == 0 || width == 0) return
+        if (bounds.isEmpty || width == 0) return
         scale = fitScale()
-        centerX = imageW / 2f
-        centerY = imageH / 2f
+        centerX = bounds.exactCenterX()
+        centerY = bounds.exactCenterY()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldW: Int, oldH: Int) { fit(); load() }
@@ -74,13 +85,15 @@ class CompareView(context: Context, files: List<File>) : View(context) {
     }
 
     private fun visible() = Rect(
-        max(0, (centerX - width / 2f / scale).toInt()), max(0, (centerY - height / 2f / scale).toInt()),
-        min(imageW, (centerX + width / 2f / scale).toInt() + 1), min(imageH, (centerY + height / 2f / scale).toInt() + 1))
+        max(bounds.left, (centerX - width / 2f / scale).toInt()), max(bounds.top, (centerY - height / 2f / scale).toInt()),
+        min(bounds.right, (centerX + width / 2f / scale).toInt() + 1), min(bounds.bottom, (centerY + height / 2f / scale).toInt() + 1))
 
     /** Reads the visible part in the background. Newer requests replace older ones. */
     private fun load() {
+        if (worker.isShutdown) return
+        if (index >= decoders.size) { loadWhole(index); return }
         val d = decoders[index] ?: return
-        if (scale <= 0f || worker.isShutdown) return
+        if (scale <= 0f) return
         val area = visible()
         if (area.isEmpty) return
         val which = index
@@ -96,21 +109,32 @@ class CompareView(context: Context, files: List<File>) : View(context) {
         }
     }
 
+    private fun loadWhole(i: Int) {
+        if (overview[i] != null) return
+        // These are big, so keep only the one on screen.
+        for (k in decoders.size until overview.size) if (k != i) overview[k] = null
+        worker.execute {
+            val b = try { loaders[i - decoders.size]() } catch (e: Exception) { null } catch (e: OutOfMemoryError) { null }
+            if (b != null) post { if (index == i) { overview[i] = b; invalidate() } }
+        }
+    }
+
     private fun place(r: Rect) = RectF(
         (r.left - centerX) * scale + width / 2f, (r.top - centerY) * scale + height / 2f,
         (r.right - centerX) * scale + width / 2f, (r.bottom - centerY) * scale + height / 2f)
 
     override fun onDraw(canvas: Canvas) {
         if (scale <= 0f) return
+        canvas.clipRect(place(bounds))
         overview[index]?.let { canvas.drawBitmap(it, null, place(Rect(0, 0, imageW, imageH)), paint) }
         detail?.takeIf { it.index == index }?.let { canvas.drawBitmap(it.bitmap, null, place(it.area), paint) }
     }
 
     private fun changed() {
-        val halfW = min(imageW / 2f, width / 2f / scale)
-        val halfH = min(imageH / 2f, height / 2f / scale)
-        centerX = centerX.coerceIn(halfW, imageW - halfW)
-        centerY = centerY.coerceIn(halfH, imageH - halfH)
+        val halfW = min(bounds.width() / 2f, width / 2f / scale)
+        val halfH = min(bounds.height() / 2f, height / 2f / scale)
+        centerX = centerX.coerceIn(bounds.left + halfW, max(bounds.left + halfW, bounds.right - halfW))
+        centerY = centerY.coerceIn(bounds.top + halfH, max(bounds.top + halfH, bounds.bottom - halfH))
         invalidate()
         load()
     }

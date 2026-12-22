@@ -41,9 +41,11 @@ Java_com_gentlegiant2_textureextractor_NativeMerger_prepare(JNIEnv* env, jobject
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_gentlegiant2_textureextractor_NativeMerger_stats(JNIEnv* env, jobject, jlong h) {
     const MergeStats& s = get(h)->stats();
-    const jdouble v[7] = {(double)s.positions, (double)s.positionsUsed, (double)s.framesUsed, (double)s.width, (double)s.height, s.scale, s.whiteFromFlash ? 1.0 : 0.0};
-    jdoubleArray a = env->NewDoubleArray(7);
-    if (a) env->SetDoubleArrayRegion(a, 0, 7, v);
+    const jdouble v[16] = {(double)s.positions, (double)s.positionsUsed, (double)s.framesUsed, (double)s.width, (double)s.height, s.scale, s.whiteFromFlash ? 1.0 : 0.0,
+        (double)s.crop[0], (double)s.crop[1], (double)s.crop[2], (double)s.crop[3], (double)s.mapWidth, (double)s.mapHeight,
+        s.heightRange, s.mapsGuessed ? 1.0 : 0.0, s.mmPerMapPixel};
+    jdoubleArray a = env->NewDoubleArray(16);
+    if (a) env->SetDoubleArrayRegion(a, 0, 16, v);
     return a;
 }
 
@@ -57,6 +59,23 @@ Java_com_gentlegiant2_textureextractor_NativeMerger_render(JNIEnv* env, jobject,
     if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0) return JNI_FALSE;
     bool ok = true;
     try { get(h)->render(merged, (uint8_t*)pixels, info.stride); } catch (const std::exception&) { ok = false; }
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return ok;
+}
+
+// height is a direct buffer with room for two bytes per map pixel.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_gentlegiant2_textureextractor_NativeMerger_maps(JNIEnv* env, jobject, jlong h, jobject bitmap, jobject height) {
+    AndroidBitmapInfo info;
+    void* pixels = nullptr;
+    const MergeStats& s = get(h)->stats();
+    void* out = env->GetDirectBufferAddress(height);
+    if (!out || env->GetDirectBufferCapacity(height) < (jlong)s.mapWidth * s.mapHeight * 2) return JNI_FALSE;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        (int)info.width != s.mapWidth || (int)info.height != s.mapHeight) return JNI_FALSE;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0) return JNI_FALSE;
+    bool ok = true;
+    try { get(h)->maps((uint8_t*)pixels, info.stride, (uint16_t*)out); } catch (const std::exception&) { ok = false; }
     AndroidBitmap_unlockPixels(env, bitmap);
     return ok;
 }

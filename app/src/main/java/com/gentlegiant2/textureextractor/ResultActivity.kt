@@ -3,12 +3,16 @@ package com.gentlegiant2.textureextractor
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ContentValues
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Color
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
-import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -18,70 +22,102 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONObject
 import java.io.File
+import java.io.OutputStream
 import kotlin.concurrent.thread
 
-/** Merges a scan if needed, then shows the result against a single shot. */
+/** Merges a scan if needed, then shows its color, normal and height maps. */
 class ResultActivity : Activity() {
-    companion object { const val DIR = "dir"; const val TITLE = "title" }
+    companion object {
+        const val DIR = "dir"
+        const val TITLE = "title"
+        private val MAPS = listOf("Color", "Normal", "Height")
+    }
 
     private lateinit var dir: File
     private lateinit var info: TextView
     private lateinit var stage: FrameLayout
+    private lateinit var mapButton: Button
+    private lateinit var cropButton: Button
     private lateinit var compare: Button
+    private lateinit var model: Button
     private lateinit var save: Button
     private lateinit var again: Button
     private val ticker = Handler(Looper.getMainLooper())
     private var viewer: CompareView? = null
+    private var result: ScanResult? = null
     private var waiting = false
+    private var map = 0
+    private var crop = true
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         dir = File(intent.getStringExtra(DIR)!!)
+        crop = ScanResult.cropOn(this)
         val pad = (12 * resources.displayMetrics.density).toInt()
 
         info = TextView(this).apply {
-            textSize = 16f
+            textSize = 14f
             setTextColor(Color.WHITE)
             setPadding(pad, pad, pad, pad)
         }
         stage = FrameLayout(this)
-        compare = Button(this).apply {
-            text = "Hold to see it without merging"
+        mapButton = button("") { map = (map + 1) % MAPS.size; labels(); viewer?.index = picture() }
+        cropButton = button("") {
+            crop = !crop
+            ScanResult.setCrop(this, crop)
+            labels()
+            result?.let { viewer?.bounds = it.area(crop) }
+            viewer?.forget(3)   // The height picture's contrast depends on the area.
+        }
+        model = button("View in 3D") {
+            startActivity(Intent(this, ModelActivity::class.java).putExtra(DIR, dir.path))
+        }
+        compare = button("Hold: unmerged") {}.apply {
             setOnTouchListener { v, e ->
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> { viewer?.index = 1; v.isPressed = true }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { viewer?.index = 0; v.isPressed = false }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { viewer?.index = picture(); v.isPressed = false }
                 }
                 true
             }
         }
-        save = Button(this).apply { text = "Save to gallery"; setOnClickListener { saveToGallery() } }
-        again = Button(this).apply { text = "Merge again"; setOnClickListener { begin() } }
+        save = button("Save to gallery") { saveToGallery() }
+        again = button("Merge again") { begin() }
+        labels()
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = true
             setBackgroundColor(Color.BLACK)
             addView(info, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(stage, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(compare, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(LinearLayout(context).apply {
-                gravity = Gravity.CENTER
-                addView(save, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(again, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            for (row in listOf(listOf(mapButton, cropButton), listOf(model, compare), listOf(save, again)))
+                addView(LinearLayout(context).apply {
+                    for (b in row) addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         })
         if (MergeJob.isRunning(dir)) watch() else if (MergeJob.isReady(dir)) show() else begin()
     }
 
+    private fun button(label: String, action: () -> Unit) = Button(this).apply {
+        text = label
+        setOnClickListener { action() }
+    }
+
     override fun onDestroy() { ticker.removeCallbacksAndMessages(null); super.onDestroy() }
 
+    /** Picture numbers in the viewer: 0 merged, 1 unmerged, 2 normal, 3 height. */
+    private fun picture() = if (map == 0) 0 else map + 1
+
+    private fun labels() {
+        mapButton.text = "Showing: ${MAPS[map]}"
+        cropButton.text = if (crop) "Smart crop: on" else "Smart crop: off"
+    }
+
     private fun buttons(ready: Boolean, retry: Boolean) {
-        compare.isEnabled = ready
-        save.isEnabled = ready
+        for (b in listOf(mapButton, cropButton, model, compare, save)) b.isEnabled = ready
         again.isEnabled = retry
     }
 
@@ -118,46 +154,82 @@ class ResultActivity : Activity() {
     }
 
     private fun show() {
-        info.text = try {
-            val o = JSONObject(File(dir, "merge.json").readText())
-            val mp = o.getLong("width") * o.getLong("height") / 1e6
-            "${intent.getStringExtra(TITLE)}: ${o.getInt("width")} x ${o.getInt("height")} (%.0f MP)\n".format(mp) +
-                "Used ${o.getInt("positions_used")} of ${o.getInt("positions")} shots, " +
-                "${o.getInt("frames_used")} RAW frames, ${o.getInt("seconds")} s\n" +
-                (if (o.optBoolean("white_from_flash")) "Color set from the flash light\n" else "Color set by the camera\n") +
-                "Pinch or double-tap to zoom, then drag to move around"
-        } catch (e: Exception) { "Merged" }
+        val r = try { ScanResult(dir) } catch (e: Exception) {
+            info.text = "Could not open this result. Merge it again"
+            buttons(ready = false, retry = true)
+            return
+        }
+        result = r
+        info.text = "${intent.getStringExtra(TITLE)}: ${r.width} x ${r.height} (%.0f MP), used ".format(r.width.toLong() * r.height / 1e6) +
+            "${r.positionsUsed} of ${r.positions} shots, ${r.seconds} s\n" +
+            (if (r.guessed) "Relief is only guessed. Scan at least 3 positions to measure it\n"
+            else "Relief: about %.1f mm from lowest to highest\n".format(r.heightRangeMm)) +
+            "Pinch or double-tap to zoom, then drag"
         stage.removeAllViews()
-        viewer = CompareView(this, listOf(File(dir, MergeJob.MERGED), File(dir, MergeJob.SINGLE))).also {
+        viewer = CompareView(this, listOf(File(dir, MergeJob.MERGED), File(dir, MergeJob.SINGLE)), listOf(
+            { BitmapFactory.decodeFile(File(dir, MergeJob.NORMAL).path) },
+            { r.heightPicture(r.onMap(r.area(crop))) },
+        )).also {
+            it.bounds = r.area(crop)
+            it.index = picture()
             stage.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         buttons(ready = true, retry = true)
     }
 
     private fun saveToGallery() {
+        val r = result ?: return
+        val cropped = crop
         save.isEnabled = false
+        save.text = "Saving"
         thread {
             val message = try {
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, "texture-${dir.name}.jpg")
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Texture Extractor")
+                val name = "texture-${dir.name}"
+                export("$name-color.jpg", "image/jpeg") { out ->
+                    if (!cropped) File(dir, MergeJob.MERGED).inputStream().use { it.copyTo(out) }
+                    else part(File(dir, MergeJob.MERGED), r.crop, Bitmap.CompressFormat.JPEG, 97, out)
                 }
-                val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
-                try {
-                    contentResolver.openOutputStream(uri)!!.use { out ->
-                        File(dir, MergeJob.MERGED).inputStream().use { it.copyTo(out) }
+                val area = r.onMap(r.area(cropped))
+                export("$name-normal.png", "image/png") { out ->
+                    if (!cropped) File(dir, MergeJob.NORMAL).inputStream().use { it.copyTo(out) }
+                    else part(File(dir, MergeJob.NORMAL), area, Bitmap.CompressFormat.PNG, 100, out)
+                }
+                export("$name-height.png", "image/png") { out ->
+                    val h = r.heights()
+                    Png16.write(out, area.width(), area.height()) { y, row ->
+                        h.position((area.top + y) * r.mapWidth + area.left)
+                        h.get(row)
                     }
-                } catch (e: Exception) {
-                    contentResolver.delete(uri, null, null)
-                    throw e
                 }
-                "Saved to Pictures/Texture Extractor"
-            } catch (e: Exception) { "Could not save: ${e.message ?: e}" }
+                "Saved color, normal and height to Pictures/Texture Extractor"
+            } catch (e: Exception) { "Could not save: ${e.message ?: e}"
+            } catch (e: OutOfMemoryError) { "Not enough memory. Close other apps and try again" }
             runOnUiThread {
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                save.text = "Save to gallery"
                 save.isEnabled = viewer != null
             }
+        }
+    }
+
+    private fun part(file: File, area: Rect, format: Bitmap.CompressFormat, quality: Int, out: OutputStream) {
+        val d = BitmapRegionDecoder.newInstance(file.path)
+        val b = try { d.decodeRegion(area, null) } finally { d.recycle() }
+        try { check(b.compress(format, quality, out)) { "writing failed" } } finally { b.recycle() }
+    }
+
+    private fun export(name: String, type: String, write: (OutputStream) -> Unit) {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, type)
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Texture Extractor")
+        }
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
+        try {
+            contentResolver.openOutputStream(uri)!!.buffered(1 shl 16).use(write)
+        } catch (e: Throwable) {
+            contentResolver.delete(uri, null, null)
+            throw e
         }
     }
 }

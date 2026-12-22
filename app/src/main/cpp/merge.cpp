@@ -461,6 +461,12 @@ struct Merger::Impl {
     Img mosaic;                         // Contrast image of everything placed so far.
     std::vector<uint8_t> filled;
     std::vector<float> depth;           // How many frames cover each cell.
+    std::vector<uint8_t> seen;          // How many frames cover each cell, unsmoothed.
+    std::array<std::vector<float>, 3> surface;  // Even-lit color of each cell.
+    Img evenLight;                      // Per canvas half pixel: removes leftover shading from the merged color.
+    Img relief;                         // Height in canvas half pixels, positive towards the camera.
+    double focalHalf = 1414;
+    double refDistanceMm = 150;
     double color[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     std::vector<float> curve;
 
@@ -861,6 +867,9 @@ struct Merger::Impl {
                 frames[used[i]].gain[c] = smooth(v, 1.2f);
             }
         });
+        seen.resize(depth.size());
+        for (size_t i = 0; i < depth.size(); i++) seen[i] = (uint8_t)std::min(255.f, depth[i]);
+        surface = target;
         for (float& d : depth) d = std::max(d, 1.f);
         depth = smooth(depth, 2);
     }
@@ -915,6 +924,465 @@ struct Merger::Impl {
             }
             std::vector<int16_t>().swap(q.d);
         });
+    }
+
+    // ---- Relief ----
+
+    // Camera position over the surface for each used frame. One unit is the reference shot's distance.
+    struct Pose { double x = 0, y = 0, z = 1; };
+
+    // The canvas is the reference camera's picture. If that camera was tilted, distances on the canvas are slightly
+    // skewed, and the other views reveal by how much.
+    Mat plane(double a, double b) const {
+        const double ox = frames[ref].H[2], oy = frames[ref].H[5], f = focalHalf, cx = hw / 2.0, cy = hh / 2.0;
+        auto unit = [](std::array<double, 3> v) {
+            const double l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            return std::array<double, 3>{v[0] / l, v[1] / l, v[2] / l};
+        };
+        const auto e1 = unit({1, 0, a});
+        std::array<double, 3> t = {0, 1, b};
+        const double d = t[0] * e1[0] + t[1] * e1[1] + t[2] * e1[2];
+        const auto e2 = unit({t[0] - d * e1[0], t[1] - d * e1[1], t[2] - d * e1[2]});
+        const Mat basis = {e1[0], e2[0], 0, e1[1], e2[1], 0, e1[2], e2[2], 1};
+        return mul({f, 0, cx - ox, 0, f, cy - oy, 0, 0, 1}, basis);
+    }
+
+    std::vector<Pose> poses(const std::vector<int>& used, Mat& toCanvas) const {
+        const Mat Ki = {1 / focalHalf, 0, -hw / 2.0 / focalHalf, 0, 1 / focalHalf, -hh / 2.0 / focalHalf, 0, 0, 1};
+        auto cost = [&](double a, double b) {
+            const Mat A = plane(a, b);
+            double s = 0;
+            for (int i : used) {
+                const Mat m = mul(mul(Ki, frames[i].H), A);
+                const double p = m[0] * m[0] + m[3] * m[3] + m[6] * m[6], q = m[1] * m[1] + m[4] * m[4] + m[7] * m[7];
+                const double c = m[0] * m[1] + m[3] * m[4] + m[6] * m[7];
+                s += ((p - q) * (p - q) + 4 * c * c) / ((p + q) * (p + q));
+            }
+            return s / used.size() + 2e-4 * (a * a + b * b);
+        };
+        double a = 0, b = 0, best = cost(0, 0);
+        for (double step = 0.1; step > 1e-4; step /= 2) for (bool better = true; better;) {
+            better = false;
+            for (int k = 0; k < 4; k++) {
+                const double u = a + (k == 0 ? step : k == 1 ? -step : 0), v = b + (k == 2 ? step : k == 3 ? -step : 0);
+                if (std::fabs(u) > 0.7 || std::fabs(v) > 0.7) continue;
+                const double c = cost(u, v);
+                if (c < best) { best = c; a = u; b = v; better = true; }
+            }
+        }
+        toCanvas = plane(a, b);
+        std::vector<Pose> out(frames.size());
+        for (int i : used) {
+            const Mat m = mul(mul(Ki, frames[i].H), toCanvas);
+            const double p = std::sqrt(m[0] * m[0] + m[3] * m[3] + m[6] * m[6]), q = std::sqrt(m[1] * m[1] + m[4] * m[4] + m[7] * m[7]);
+            const double l = 2 / (p + q);
+            const double r1[3] = {m[0] * l, m[3] * l, m[6] * l}, r2[3] = {m[1] * l, m[4] * l, m[7] * l}, t[3] = {m[2] * l, m[5] * l, m[8] * l};
+            const double r3[3] = {r1[1] * r2[2] - r1[2] * r2[1], r1[2] * r2[0] - r1[0] * r2[2], r1[0] * r2[1] - r1[1] * r2[0]};
+            Pose& o = out[i];
+            o.x = -(r1[0] * t[0] + r1[1] * t[1] + r1[2] * t[2]);
+            o.y = -(r2[0] * t[0] + r2[1] * t[1] + r2[2] * t[2]);
+            o.z = std::max(0.2, r3[0] * t[0] + r3[1] * t[1] + r3[2] * t[2]);
+        }
+        return out;
+    }
+
+    // Broad shapes: raised spots slide differently between views, which the local alignment already measured.
+    // Returns heights in half pixels on the alignment grid, with how far each can be trusted (0 to 1).
+    void parallax(const std::vector<int>& used, const std::vector<Pose>& pose, const Mat& toPlane, Img& height, Img& sure) const {
+        const int gw = CW / NODE + 2, gh = CH / NODE + 2;
+        height = Img(gw, gh);
+        sure = Img(gw, gh);
+        for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
+            double X, Y;
+            apply(toPlane, x * NODE, y * NODE, X, Y);
+            struct S { double w, dx, dy, fx, fy; };
+            std::vector<S> s;
+            for (int i : used) {
+                const Frame& f = frames[i];
+                const int a = x - f.ox / NODE, b = y - f.oy / NODE;
+                if (a < 0 || b < 0 || a >= f.flow.w || b >= f.flow.h || !inside(f, (float)x * NODE, (float)y * NODE, 4)) continue;
+                const size_t k = (size_t)b * f.flow.w + a;
+                // The reference defines zero shift, so it is certain even without a measurement.
+                const double w = i == ref ? 1 : f.flow.ok[k];
+                if (w <= 0) continue;
+                const Pose& p = pose[i];
+                s.push_back({w, (X - p.x) / p.z, (Y - p.y) / p.z, f.flow.x[k], f.flow.y[k]});
+            }
+            double h = 0, strength = 0;
+            std::vector<double> keep(s.size(), 1);
+            for (int pass = 0; pass < 3 && s.size() >= 3; pass++) {
+                double sw = 0, mdx = 0, mdy = 0, mfx = 0, mfy = 0;
+                for (size_t i = 0; i < s.size(); i++) {
+                    const double w = s[i].w * keep[i];
+                    sw += w; mdx += w * s[i].dx; mdy += w * s[i].dy; mfx += w * s[i].fx; mfy += w * s[i].fy;
+                }
+                mdx /= sw; mdy /= sw; mfx /= sw; mfy /= sw;
+                double num = 0, den = 0;
+                for (size_t i = 0; i < s.size(); i++) {
+                    const double w = s[i].w * keep[i], dx = s[i].dx - mdx, dy = s[i].dy - mdy;
+                    num += w * (dx * (s[i].fx - mfx) + dy * (s[i].fy - mfy));
+                    den += w * (dx * dx + dy * dy);
+                }
+                h = num / (den + 1e-3);
+                strength = den;
+                for (size_t i = 0; i < s.size(); i++) {
+                    const double e = std::hypot(s[i].fx - mfx - h * (s[i].dx - mdx), s[i].fy - mfy - h * (s[i].dy - mdy));
+                    keep[i] = 1 / (1 + e * e / 0.16);
+                }
+            }
+            height.at(x, y) = (float)h;
+            sure.at(x, y) = (float)(strength / (strength + 0.03));
+        }
+        // Remove single bad points, then the overall tilt, which belongs to the camera and not to the surface.
+        Img h = height;
+        for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
+            std::vector<float> v;
+            for (int j = std::max(0, y - 1); j <= std::min(gh - 1, y + 1); j++)
+                for (int i = std::max(0, x - 1); i <= std::min(gw - 1, x + 1); i++) if (sure.at(i, j) > 0.1f) v.push_back(height.at(i, j));
+            if (v.size() < 3) { sure.at(x, y) = 0; continue; }
+            std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+            const float m = v[v.size() / 2];
+            if (std::fabs(height.at(x, y) - m) > 2) h.at(x, y) = m;
+        }
+        std::vector<double> c(3, 0);
+        for (int pass = 0; pass < 5; pass++) {
+            std::vector<double> a(9, 0), b(3, 0);
+            for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) {
+                const double e = h.at(x, y) - c[0] - c[1] * x - c[2] * y;
+                const double w = sure.at(x, y) / (1 + (pass ? e * e / 9 : 0)), t[3] = {1, (double)x, (double)y};
+                for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) a[i * 3 + j] += w * t[i] * t[j]; b[i] += w * t[i] * h.at(x, y); }
+            }
+            for (int i = 0; i < 3; i++) a[i * 4] += 1e-6;
+            if (!solve(a, b, 3)) break;
+            c = b;
+        }
+        for (int y = 0; y < gh; y++) for (int x = 0; x < gw; x++) h.at(x, y) -= (float)(c[0] + c[1] * x + c[2] * y);
+        height = h;
+    }
+
+    // Fine detail: a spot that faces the flash looks brighter. The flash moves with the phone, so how the brightness
+    // of each spot changes from shot to shot gives its slope.
+    void shading(const std::vector<int>& used, const std::vector<Pose>& pose, const Mat& toPlane, Img& gx, Img& gy) {
+        gx = Img(CW, CH);
+        gy = Img(CW, CH);
+        evenLight = Img(CW, CH, 1);
+        parallel(CH, 64, [&](int y) {
+            struct Sum { float w, x, y, xx, yy, xy, v, vx, vy; };
+            static thread_local std::vector<Sum> sum;
+            sum.assign(CW, Sum{});
+            for (int i : used) {
+                const Frame& f = frames[i];
+                if (y < f.oy || y >= f.oy + f.bh) continue;
+                const View& t = views.at(f.position);
+                const Dng& r = *f.raw;
+                const float clip = r.white * 0.98f;
+                for (int x = f.ox; x < f.ox + f.bw; x++) {
+                    const size_t q = (size_t)(y - t.y0) * t.w + (x - t.x0);
+                    if (y < t.y0 || y >= t.y0 + t.h || x < t.x0 || x >= t.x0 + t.w) continue;
+                    // Slopes make brightness differ between shots, so be more forgiving here than when merging.
+                    float w = std::sqrt(t.trust[q] / 255.f);
+                    if (w < 0.05f) continue;
+                    float u, v;
+                    f.toFrame((float)x, (float)y, u, v);
+                    const float edge = std::min({u, v, hw - 1 - u, hh - 1 - v});
+                    if (edge < 2) continue;
+                    w *= std::min(1.f, edge / 60);
+                    float g[4];
+                    for (int k = 0; k < 4; k++) g[k] = cell(f.gain[r.cfa[k]], (float)x, (float)y);
+                    const int a = (int)u, b = (int)v;
+                    const float fu = u - a, fv = v - b;
+                    float value = 0;
+                    bool white = false;
+                    for (int j = 0; j < 2; j++) for (int k = 0; k < 2; k++) {
+                        const float m = (k ? fu : 1 - fu) * (j ? fv : 1 - fv);
+                        const int px = 2 * (a + k), py = 2 * (b + j);
+                        for (int c = 0; c < 4; c++) {
+                            const float raw = r.raw(px + (c & 1), py + (c >> 1));
+                            white |= raw >= clip;
+                            value += m * g[c] * (raw - r.black[c]);
+                        }
+                    }
+                    if (white) continue;
+                    double X, Y;
+                    apply(toPlane, x, y, X, Y);
+                    const float sx = (float)((pose[i].x - X) / pose[i].z), sy = (float)((pose[i].y - Y) / pose[i].z);
+                    Sum& s = sum[x];
+                    s.w += w; s.x += w * sx; s.y += w * sy; s.xx += w * sx * sx; s.yy += w * sy * sy; s.xy += w * sx * sy;
+                    s.v += w * value; s.vx += w * value * sx; s.vy += w * value * sy;
+                }
+            }
+            for (int x = 0; x < CW; x++) {
+                const Sum& s = sum[x];
+                if (s.w < 1.5f || s.v <= 0) continue;
+                const float mx = s.x / s.w, my = s.y / s.w, mv = s.v / s.w;
+                // The extra term holds the slope near zero where the light barely moved.
+                const float hold = 0.012f;
+                const float xx = s.xx - s.w * mx * mx + hold, yy = s.yy - s.w * my * my + hold, xy = s.xy - s.w * mx * my;
+                const float vx = (s.vx - mx * s.v) / mv, vy = (s.vy - my * s.v) / mv;
+                const float det = xx * yy - xy * xy;
+                const float bx = (yy * vx - xy * vy) / det, by = (xx * vy - xy * vx) / det;
+                // Brightness if the light came from straight above.
+                const float flat = std::clamp(1 - bx * mx - by * my, 0.4f, 2.5f);
+                gx.at(x, y) = std::clamp(-bx / flat, -2.f, 2.f);
+                gy.at(x, y) = std::clamp(-by / flat, -2.f, 2.f);
+                evenLight.at(x, y) = std::clamp(flat, 0.7f, 1.4f);
+            }
+        });
+    }
+
+    // Finds the height map that best agrees with the fine slopes and the broad heights together.
+    static Img integrate(const Img& gx, const Img& gy, const Img& broad, const Img& sure) {
+        struct Level { Img gx, gy, b, s; };
+        std::vector<Level> l(1);
+        l[0] = {gx, gy, broad, sure};
+        while (std::min(l.back().gx.w, l.back().gx.h) > 24) {
+            Level n = {down(l.back().gx), down(l.back().gy), down(l.back().b), down(l.back().s)};
+            for (float& v : n.b.d) v /= 2;     // Heights are in pixels of their own level.
+            l.push_back(std::move(n));
+        }
+        Img h;
+        for (int k = (int)l.size() - 1; k >= 0; k--) {
+            const Level& q = l[k];
+            const int w = q.gx.w, hgt = q.gx.h;
+            Img n(w, hgt);
+            if (k == (int)l.size() - 1) n = q.b;
+            else for (int y = 0; y < hgt; y++) for (int x = 0; x < w; x++) n.at(x, y) = 2 * h.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f);
+            h = std::move(n);
+            const float pull = (float)(std::pow(4.0, k) / (25.0 * 25.0));
+            const int rounds = k == (int)l.size() - 1 ? 200 : 24;
+            const int rows = 64, blocks = (hgt + rows - 1) / rows;
+            for (int it = 0; it < rounds; it++) for (int odd = 0; odd < 2; odd++) parallel(blocks, 16, [&](int b) {
+                for (int y = b * rows; y < std::min(hgt, (b + 1) * rows); y++) for (int x = (y + odd) & 1; x < w; x += 2) {
+                    float sum = 0, cnt = 0;
+                    if (x > 0) { sum += h.at(x - 1, y) + (q.gx.at(x - 1, y) + q.gx.at(x, y)) / 2; cnt++; }
+                    if (x < w - 1) { sum += h.at(x + 1, y) - (q.gx.at(x + 1, y) + q.gx.at(x, y)) / 2; cnt++; }
+                    if (y > 0) { sum += h.at(x, y - 1) + (q.gy.at(x, y - 1) + q.gy.at(x, y)) / 2; cnt++; }
+                    if (y < hgt - 1) { sum += h.at(x, y + 1) - (q.gy.at(x, y + 1) + q.gy.at(x, y)) / 2; cnt++; }
+                    const float p = pull * q.s.at(x, y) + 1e-7f;
+                    h.at(x, y) = (sum + p * q.b.at(x, y)) / (cnt + p);
+                }
+            });
+        }
+        return h;
+    }
+
+    void measureRelief() {
+        std::vector<int> used;
+        for (int i = 0; i < (int)frames.size(); i++) if (frames[i].used) used.push_back(i);
+        Mat toCanvas;
+        const auto pose = poses(used, toCanvas);
+        const Mat toPlane = inverse(toCanvas);
+        Img gx, gy, broad(CW, CH), sure(CW, CH);
+        if (views.size() >= 3) {
+            Img h, s;
+            parallax(used, pose, toPlane, h, s);
+            parallel(CH, 16, [&](int y) {
+                for (int x = 0; x < CW; x++) {
+                    broad.at(x, y) = h.bilinear(x / (float)NODE, y / (float)NODE);
+                    sure.at(x, y) = s.bilinear(x / (float)NODE, y / (float)NODE);
+                }
+            });
+            shading(used, pose, toPlane, gx, gy);
+        } else {
+            // Nothing to measure from. Darker usually means deeper, which at least looks believable.
+            stats.mapsGuessed = true;
+            const Img m = box(mosaic, 1);
+            gx = Img(CW, CH);
+            gy = Img(CW, CH);
+            for (int y = 1; y < CH - 1; y++) for (int x = 1; x < CW - 1; x++) {
+                gx.at(x, y) = std::clamp(m.at(x + 1, y) - m.at(x - 1, y), -1.f, 1.f);
+                gy.at(x, y) = std::clamp(m.at(x, y + 1) - m.at(x, y - 1), -1.f, 1.f);
+            }
+            evenLight = Img(CW, CH, 1);
+        }
+        relief = integrate(gx, gy, broad, sure);
+        // Smoothed twice, so the correction itself adds no noise to the picture.
+        evenLight = box(box(evenLight, 2), 2);
+    }
+
+    // ---- Smart crop ----
+
+    // Learns what most of the scan looks like (color, brightness, grain, height), marks cells that differ clearly,
+    // and returns the largest rectangle without any of them, as left, top, right, bottom in canvas half pixels.
+    std::array<int, 4> findTexture() const {
+        const int n = cw * ch;
+        constexpr int F = 6;
+        std::vector<std::array<float, F>> feat(n);
+        const Img low = box(mosaic, 2);
+        const Img wide = box(mosaic, 7);
+        std::vector<uint8_t> ok(n, 0);
+        const int few = views.size() >= 4 ? 4 : 1;
+        parallel(ch, 16, [&](int cy) {
+            for (int cx = 0; cx < cw; cx++) {
+                const int i = cy * cw + cx, x0 = std::max(0, cx * CELL - CELL / 2), y0 = std::max(0, cy * CELL - CELL / 2);
+                const int x1 = std::min(CW, cx * CELL + CELL / 2), y1 = std::min(CH, cy * CELL + CELL / 2);
+                // Relief needs at least two positions, so places seen only once are left out too.
+                if (seen[i] < few || surface[1][i] <= 0 || x1 - x0 < 4 || y1 - y0 < 4) continue;
+                float fine = 0, coarse = 0, height = 0;
+                int count = 0, empty = 0;
+                for (int y = y0; y < y1; y += 2) for (int x = x0; x < x1; x += 2) {
+                    if (!filled[(size_t)y * CW + x]) { empty++; continue; }
+                    const float a = mosaic.at(x, y) - low.at(x, y), b = low.at(x, y) - wide.at(x, y);
+                    fine += a * a; coarse += b * b; height += relief.at(x, y); count++;
+                }
+                if (empty > count / 8) continue;
+                ok[i] = 1;
+                feat[i] = {std::log(surface[1][i]), std::log(surface[0][i] / surface[1][i]), std::log(surface[2][i] / surface[1][i]),
+                           0.5f * std::log(fine / count + 1e-6f), 0.5f * std::log(coarse / count + 1e-6f), height / count};
+            }
+        });
+        // Average over neighbours, so the pattern of the texture itself does not count as a difference.
+        auto even = feat;
+        for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) if (ok[y * cw + x]) {
+            std::array<float, F> s{};
+            float c = 0;
+            for (int j = std::max(0, y - 1); j <= std::min(ch - 1, y + 1); j++)
+                for (int i = std::max(0, x - 1); i <= std::min(cw - 1, x + 1); i++) if (ok[j * cw + i]) {
+                    const float w = (i == x ? 2.f : 1.f) * (j == y ? 2.f : 1.f);
+                    for (int f = 0; f < F; f++) s[f] += w * feat[j * cw + i][f];
+                    c += w;
+                }
+            for (int f = 0; f < F; f++) even[y * cw + x][f] = s[f] / c;
+        }
+        const float pxPerMm = (float)(focalHalf / refDistanceMm);
+        const float least[F] = {0.10f, 0.05f, 0.06f, 0.16f, 0.16f, 0.35f * pxPerMm};
+        const std::vector<uint8_t> none(n, 0);
+        auto median = [](std::vector<float>& v) {
+            std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+            return v[v.size() / 2];
+        };
+
+        // Borders: places where the cells on opposite sides differ much more than cells usually do.
+        auto step = [&](int x, int y, int dx, int dy, std::array<float, F>& d) {
+            const int a = (y - dy) * cw + x - dx, b = (y + dy) * cw + x + dx;
+            if (x < dx || y < dy || x + dx >= cw || y + dy >= ch || !ok[a] || !ok[b]) return false;
+            for (int f = 0; f < F; f++) d[f] = std::fabs(even[a][f] - even[b][f]);
+            return true;
+        };
+        std::vector<float> all_[F];
+        std::array<float, F> d;
+        for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) for (int k = 0; k < 2; k++)
+            if (step(x, y, k == 0, k == 1, d)) for (int f = 0; f < F; f++) all_[f].push_back(d[f]);
+        if (all_[0].size() < 40) return cover(ok, none);
+        float usual[F];
+        for (int f = 0; f < F; f++) usual[f] = std::max(least[f], 1.48f * median(all_[f]));
+        std::vector<int> region(n, -1);     // -1 not covered, 0 border, then numbered regions.
+        for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) if (ok[y * cw + x]) {
+            float worst = 0;
+            for (int k = 0; k < 2; k++) if (step(x, y, k == 0, k == 1, d)) {
+                float r = 0;
+                for (int f = 0; f < F; f++) r += d[f] * d[f] / (usual[f] * usual[f]);
+                worst = std::max(worst, r);
+            }
+            region[y * cw + x] = worst > 4.5f * 4.5f ? 0 : -2;
+        }
+        auto grow = [&](int start, const std::function<bool(int)>& same) {
+            std::vector<int> g = {start};
+            std::vector<uint8_t> in(n, 0);
+            in[start] = 1;
+            for (size_t k = 0; k < g.size(); k++) for (int e = 0; e < 4; e++) {
+                const int x = g[k] % cw + (e == 0) - (e == 1), y = g[k] / cw + (e == 2) - (e == 3), q = y * cw + x;
+                if (x < 0 || y < 0 || x >= cw || y >= ch || in[q] || !same(q)) continue;
+                in[q] = 1;
+                g.push_back(q);
+            }
+            return g;
+        };
+        std::vector<std::vector<int>> regions;
+        for (int i = 0; i < n; i++) if (region[i] == -2) {
+            regions.push_back(grow(i, [&](int q) { return region[q] == -2; }));
+            for (int q : regions.back()) region[q] = (int)regions.size();
+        }
+        if (regions.empty()) return cover(ok, none);
+
+        // The largest region is the texture. Others join it if they look alike, such as bricks split by mortar.
+        size_t main = 0;
+        for (size_t k = 1; k < regions.size(); k++) if (regions[k].size() > regions[main].size()) main = k;
+        float mid[F], spread[F];
+        for (int f = 0; f < F; f++) {
+            std::vector<float> v;
+            for (int i : regions[main]) v.push_back(even[i][f]);
+            mid[f] = median(v);
+            for (float& q : v) q = std::fabs(q - mid[f]);
+            spread[f] = std::max(least[f], 1.48f * median(v));
+        }
+        std::vector<uint8_t> odd(n, 0);
+        for (int i = 0; i < n; i++) odd[i] = region[i] == 0;
+        for (size_t k = 0; k < regions.size(); k++) {
+            if (k == main) continue;
+            float r = 0;
+            for (int f = 0; f < F; f++) {
+                std::vector<float> v;
+                for (int i : regions[k]) v.push_back(even[i][f]);
+                const float e = (median(v) - mid[f]) / spread[f];
+                r += e * e;
+            }
+            // A patch of its own with a different look is an object, however small.
+            if (r > 3.5f * 3.5f) for (int i : regions[k]) odd[i] = regions[k].size() >= 5 ? 3 : 1;
+        }
+        // Keep small marks and thin lines, which usually belong to the surface, unless they stand up from it.
+        std::vector<uint8_t> done(n, 0);
+        for (int i = 0; i < n; i++) if (odd[i] && !done[i]) {
+            const auto g = grow(i, [&](int q) { return odd[q] != 0; });
+            for (int q : g) done[q] = 1;
+            bool thick = false;
+            for (int q : g) thick |= odd[q] == 3;
+            std::vector<float> rise;
+            for (int q : g) {
+                const int x = q % cw, y = q / cw;
+                bool full = x >= 2 && y >= 2 && x < cw - 2 && y < ch - 2;
+                for (int b = -2; b <= 2 && full; b++) for (int a = -2; a <= 2 && full; a++) full = odd[(y + b) * cw + x + a];
+                thick |= full;
+                // Height compared with the texture nearby.
+                std::vector<float> near;
+                for (int b = std::max(0, y - 4); b <= std::min(ch - 1, y + 4); b++)
+                    for (int a = std::max(0, x - 4); a <= std::min(cw - 1, x + 4); a++)
+                        if (ok[b * cw + a] && !odd[b * cw + a]) near.push_back(feat[b * cw + a][5]);
+                if (!near.empty()) rise.push_back(feat[q][5] - median(near));
+            }
+            bool raised = false;
+            if (g.size() >= 6 && !rise.empty()) {
+                std::sort(rise.begin(), rise.end());
+                raised = rise[rise.size() * 7 / 10] > 0.5f * pxPerMm;
+            }
+            if (!thick && !raised) for (int q : g) odd[q] = 2;
+        }
+        for (auto& o : odd) if (o == 2) o = 0;
+        const auto all = cover(ok, none), best = cover(ok, odd);
+        auto area = [](const std::array<int, 4>& r) { return (double)(r[2] - r[0]) * (r[3] - r[1]); };
+        // If hardly anything is left, the guess was wrong.
+        return area(best) > 0.12 * area(all) ? best : all;
+    }
+
+    float heightLow = 0, heightHigh = 1;
+
+    void scaleHeights() {
+        std::vector<float> v;
+        for (int y = 0; y < CH; y += 5) for (int x = 0; x < CW; x += 5)
+            if (seen[(size_t)std::min(ch - 1, (y + CELL / 2) / CELL) * cw + std::min(cw - 1, (x + CELL / 2) / CELL)]) v.push_back(relief.at(x, y));
+        if (v.size() < 100) v = {0, 1};
+        std::sort(v.begin(), v.end());
+        heightLow = v[(size_t)((v.size() - 1) * 0.0005)];
+        heightHigh = std::max(v[(size_t)((v.size() - 1) * 0.9995)], heightLow + 0.01f);
+        stats.heightRange = (heightHigh - heightLow) * stats.mmPerMapPixel;
+    }
+
+    // Largest rectangle of cells that are covered and not marked.
+    std::array<int, 4> cover(const std::vector<uint8_t>& ok, const std::vector<uint8_t>& odd) const {
+        std::vector<int> up(cw, 0);
+        int best = 0;
+        std::array<int, 4> r = {0, 0, cw, ch};
+        for (int y = 0; y < ch; y++) {
+            for (int x = 0; x < cw; x++) up[x] = ok[y * cw + x] && !odd[y * cw + x] ? up[x] + 1 : 0;
+            for (int x = 0; x < cw; x++) for (int k = x, low = up[x]; k < cw && up[k]; k++) {
+                low = std::min(low, up[k]);
+                if (low * (k - x + 1) > best) { best = low * (k - x + 1); r = {x, y - low + 1, k + 1, y + 1}; }
+            }
+        }
+        // Cells are centered on multiples of CELL. Marked cells also blur into their neighbours, so stay clear of them.
+        const int in = best ? CELL / 4 : 0;
+        return {std::clamp(r[0] * CELL - CELL / 2 + in, 0, CW - 8), std::clamp(r[1] * CELL - CELL / 2 + in, 0, CH - 8),
+                std::clamp(r[2] * CELL - CELL / 2 - in, 8, CW), std::clamp(r[3] * CELL - CELL / 2 - in, 8, CH)};
     }
 
     // ---- Color ----
@@ -1240,6 +1708,13 @@ std::string Merger::prepare(const std::vector<Shot>& shots, double focalPx) {
     m.judge();
     m.light();
     m.prepareColor();
+    progress = 465;
+    m.refDistanceMm = std::max(5.0, R.distance) * 10;
+    m.focalHalf = focalPx / 2;
+    m.measureRelief();
+    if (cancelled) return "Stopped";
+    progress = 495;
+    const auto crop = m.findTexture();
     m.mosaic = Img();
     std::vector<uint8_t>().swap(m.filled);
     for (auto& f : m.frames) if (f.used) m.stats.framesUsed++;
@@ -1248,6 +1723,16 @@ std::string Merger::prepare(const std::vector<Shot>& shots, double focalPx) {
     m.stats.scale = std::min(limit, m.stats.positionsUsed >= 6 ? 2 : m.stats.positionsUsed >= 2 ? 1.5 : 1);
     m.stats.height = (int)(2 * m.CW * m.stats.scale);
     m.stats.width = (int)(2 * m.CH * m.stats.scale);
+    // Upright: canvas x runs down, canvas y runs right to left.
+    const double s = 2 * m.stats.scale;
+    m.stats.crop[0] = (int)((m.CH - crop[3]) * s);
+    m.stats.crop[1] = (int)(crop[0] * s);
+    m.stats.crop[2] = std::min(m.stats.width - m.stats.crop[0], (int)((crop[3] - crop[1]) * s));
+    m.stats.crop[3] = std::min(m.stats.height - m.stats.crop[1], (int)((crop[2] - crop[0]) * s));
+    m.stats.mapWidth = m.CH;
+    m.stats.mapHeight = m.CW;
+    m.stats.mmPerMapPixel = m.refDistanceMm / m.focalHalf;
+    m.scaleHeights();
     progress = 500;
     return "";
 }
@@ -1280,7 +1765,8 @@ void Merger::render(bool merged, uint8_t* rgba, size_t strideBytes) {
         const float inv = (float)(1 / m.stats.scale);
         for (size_t i = 0; i < luma.size(); i++) {
             float* q = &rgb[i * 3];
-            const float c[3] = {q[0], q[1], q[2]};
+            const float lit = merged ? m.evenLight.bilinear((i % W) * inv / 2, (t + i / W) * inv / 2) : 1.f;
+            const float c[3] = {q[0] * lit, q[1] * lit, q[2] * lit};
             for (int k = 0; k < 3; k++) {
                 float v = (float)(m.color[k * 3] * c[0] + m.color[k * 3 + 1] * c[1] + m.color[k * 3 + 2] * c[2]);
                 q[k] = m.curve[(int)(std::clamp(v, 0.f, 1.f) * 4096)];
@@ -1305,5 +1791,26 @@ void Merger::render(bool merged, uint8_t* rgba, size_t strideBytes) {
         }
         const int n = ++done;
         progress = merged ? 500 + 350 * n / bands : 900 + 50 * n / bands;
+    });
+}
+
+void Merger::maps(uint8_t* rgba, size_t strideBytes, uint16_t* height) const {
+    const Impl& m = *p;
+    const Img& h = m.relief;
+    const int W = m.CW, H = m.CH;
+    const float scale = 65535 / (m.heightHigh - m.heightLow);
+    parallel(H, 64, [&](int y) {
+        for (int x = 0; x < W; x++) {
+            const float sx = (h.at(std::min(x + 1, W - 1), y) - h.at(std::max(x - 1, 0), y)) / 2;
+            const float sy = (h.at(x, std::min(y + 1, H - 1)) - h.at(x, std::max(y - 1, 0))) / 2;
+            // Upright right is canvas -y and upright up is canvas -x, and a normal leans away from the uphill side.
+            const float n = 1 / std::sqrt(sx * sx + sy * sy + 1);
+            uint8_t* o = rgba + (size_t)x * strideBytes + (size_t)(H - 1 - y) * 4;
+            o[0] = (uint8_t)std::lround(127.5f + 127.5f * sy * n);
+            o[1] = (uint8_t)std::lround(127.5f + 127.5f * sx * n);
+            o[2] = (uint8_t)std::lround(127.5f + 127.5f * n);
+            o[3] = 255;
+            height[(size_t)x * H + H - 1 - y] = (uint16_t)std::lround(std::clamp((h.at(x, y) - m.heightLow) * scale, 0.f, 65535.f));
+        }
     });
 }

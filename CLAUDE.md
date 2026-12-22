@@ -16,7 +16,7 @@ textures with normal and height maps. Target phone: Galaxy S26 Ultra.
 - Reject blurry shots. Keep the RAW files so scans can be reprocessed, with an easy way to delete them.
 
 ## Roadmap
-Camera check (done) -> guided capture (done) -> merge of the whole area (0.5) -> normals and height -> tiling, export
+Camera check (done) -> guided capture (done) -> merge of the whole area (done) -> normals, height, smart crop, 3D viewer (0.6) -> seamless tiling
 
 ## Merge (app/src/main/cpp)
 `merge.cpp` is plain C++ with no Android code, so it can be compiled and tested on a computer.
@@ -31,10 +31,25 @@ Color: if the DNG has no usable white point (0.3 scans store 1,1,1), white is co
 Raise `ENGINE` in MergeJob.kt when results improve, so old merges are redone on opening.
 Tested on simulated scans: detail just past a single shot's pixel limit matched the truth 0.71 vs 0.39.
 
+## Normals and height (measureRelief in merge.cpp)
+Camera positions come from the homographies. Broad height comes from parallax (the local flow), fine slopes from how each
+pixel's brightness changes with flash position, and `integrate` joins both into one height map. Normals are its gradient,
+OpenGL style (green up). Maps are at half the RAW resolution. Under 3 positions relief is only guessed from brightness.
+Simulated stone: fine relief matched the truth 0.97, at about 0.8 of true depth. Fabric weave near the pixel limit: 0.62.
+
+## Smart crop (findTexture in merge.cpp)
+Finds clear borders on a 32 px grid (color, brightness, grain, height), takes the largest region as the texture, joins
+similar regions (bricks), and returns the largest rectangle without anything else. It is a stored rectangle, so the
+option switches instantly and applies to viewing, 3D and saving.
+
+## 3D viewer
+`Models.kt` builds the shapes and `assets/model.*` are the shaders, both testable off the phone (WebGL2 runs the shaders).
+Repeats are mirrored in the shader to hide seams.
+
 ## Scan files
 `<external files>/scans/<yyyyMMdd-HHmmss>/`: `scan.json` (lens data), `shots.jsonl` (one line per position),
 `pNNN_litN.dng`, `pNNN_dark.dng`, `thumb.jpg`,
-`merged.jpg`, `single.jpg` (one frame per spot, same size) and `merge.json`. Tracked x/y are rough cm, right and up as seen on screen.
+`merged.jpg`, `single.jpg` (one frame per spot, same size), `normal.png`, `height.r16` (16 bit) and `merge.json`. Tracked x/y are rough cm, right and up as seen on screen.
 
 ## How testing works
 Push to `main` -> GitHub Actions (`.github/workflows/build.yml`) builds a signed APK and

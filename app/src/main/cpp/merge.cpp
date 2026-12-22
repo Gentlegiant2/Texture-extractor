@@ -489,6 +489,9 @@ struct Merger::Impl {
     std::array<std::vector<float>, 3> surface;  // Even-lit color of each cell.
     Img evenLight;                      // Per canvas half pixel: removes leftover shading from the merged color.
     Img rough;                          // Roughness, one value for every 2 x 2 canvas half pixels.
+    std::vector<float> white;           // Brightness of each cell's own color, where 1 is a white surface.
+    double flashX = 0, flashY = 0;      // Flash next to the lens, in scan distances.
+    double shiny = 0;                   // Share of the scan that glares enough to disturb the relief.
     std::vector<int> lightHeads;        // Sharpest frame of each position, with its average colors per cell.
     std::vector<std::vector<float>> lightCells;
     Img relief;                         // Height in canvas half pixels, positive towards the camera.
@@ -816,7 +819,7 @@ struct Merger::Impl {
         for (int cy = f.oy / CELL; cy < ch && cy * CELL <= f.oy + f.bh + CELL; cy++)
             for (int cx = f.ox / CELL; cx < cw && cx * CELL <= f.ox + f.bw + CELL; cx++) {
                 double sum[3] = {0, 0, 0}, cnt[3] = {0, 0, 0};
-                for (int j = 0; j < CELL; j += 3) for (int i = 0; i < CELL; i += 3) {
+                for (int j = 0; j < CELL; j++) for (int i = 0; i < CELL; i++) {
                     float x = cx * CELL + i - CELL / 2.f, y = cy * CELL + j - CELL / 2.f, u, v;
                     if (x < 0 || y < 0 || x >= CW || y >= CH) continue;
                     f.toFrame(x, y, u, v);
@@ -827,7 +830,7 @@ struct Merger::Impl {
                         sum[c] += r.at(2 * a + (q & 1), 2 * b + (q >> 1)); cnt[c]++;
                     }
                 }
-                for (int c = 0; c < 3; c++) if (cnt[c] > 20) out[c][(size_t)cy * cw + cx] = (float)std::max(sum[c] / cnt[c], 0.5);
+                for (int c = 0; c < 3; c++) if (cnt[c] > 200) out[c][(size_t)cy * cw + cx] = (float)std::max(sum[c] / cnt[c], 0.5);
             }
     }
 
@@ -1142,6 +1145,31 @@ struct Merger::Impl {
         gx = Img(CW, CH);
         gy = Img(CW, CH);
         evenLight = Img(CW, CH, 1);
+        // On a second pass the glare is known. Take it out, or it would pass for slopes facing the flash. The lighting
+        // correction already evened out each cell's average, glare included, so only the difference to that matters.
+        const bool known = !white.empty() && relief.w == CW;
+        const Img soft = known ? box(relief, 1) : Img();
+        auto extra = [&](int i, int x, int y) {
+            double X, Y;
+            apply(toPlane, x, y, X, Y);
+            const float gx = (soft.clampAt(x + 1, y) - soft.clampAt(x - 1, y)) / 2, gy = (soft.clampAt(x, y + 1) - soft.clampAt(x, y - 1)) / 2;
+            return 1 + std::min(4.f, glare(rough.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f), tilt(pose[i], flashX, flashY, X, Y, gx, gy), WOBBLE) / cell(white, (float)x, (float)y));
+        };
+        std::vector<std::vector<float>> usual(frames.size());
+        if (known) parallel((int)used.size(), 16, [&](int k) {
+            const Frame& f = frames[used[k]];
+            std::vector<float> a((size_t)cw * ch, 0);
+            for (int cy = f.oy / CELL; cy < ch && cy * CELL <= f.oy + f.bh; cy++) for (int cx = f.ox / CELL; cx < cw && cx * CELL <= f.ox + f.bw; cx++) {
+                float s = 0; int c = 0;
+                for (int j = -CELL / 2 + 2; j < CELL / 2; j += 5) for (int i = -CELL / 2 + 2; i < CELL / 2; i += 5) {
+                    const int x = cx * CELL + i, y = cy * CELL + j;
+                    if (x < 0 || y < 0 || x >= CW || y >= CH) continue;
+                    s += extra(used[k], x, y); c++;
+                }
+                if (c) a[(size_t)cy * cw + cx] = s / c;
+            }
+            usual[used[k]] = smooth(a, 1.2f);
+        });
         parallel(CH, 64, [&](int y) {
             struct Sum { float w, x, y, xx, yy, xy, v, vx, vy; };
             static thread_local std::vector<Sum> sum;
@@ -1179,6 +1207,7 @@ struct Merger::Impl {
                         }
                     }
                     if (white) continue;
+                    if (known) value *= cell(usual[i], (float)x, (float)y) / extra(i, x, y);
                     double X, Y;
                     apply(toPlane, x, y, X, Y);
                     const float sx = (float)((pose[i].x - X) / pose[i].z), sy = (float)((pose[i].y - Y) / pose[i].z);
@@ -1272,23 +1301,36 @@ struct Merger::Impl {
             evenLight = Img(CW, CH, 1);
         }
         relief = integrate(gx, gy, broad, sure);
-        if (views.size() >= 3) measureRoughness(pose, toPlane);
-        else rough = Img(CW / 2, CH / 2, 0.8f);
+        if (views.size() >= 3) {
+            measureRoughness(pose, toPlane);
+            for (int pass = 0; pass < PASSES && shiny > 0.03; pass++) {
+                shading(used, pose, toPlane, gx, gy);
+                relief = integrate(gx, gy, broad, sure);
+                measureRoughness(pose, toPlane);
+            }
+        } else rough = Img(CW / 2, CH / 2, 0.8f);
         // Smoothed twice, so the correction itself adds no noise to the picture.
         evenLight = box(box(evenLight, 2), 2);
     }
 
     // ---- Roughness ----
 
-    static constexpr int LOBES = 9;
-    static constexpr float LOBE[LOBES] = {0.15f, 0.21f, 0.28f, 0.36f, 0.45f, 0.55f, 0.67f, 0.82f, 1.0f};
+#ifndef PASSES
+    static constexpr int PASSES = 1;
+#endif
+    static constexpr int LOBES = 8;
+    static constexpr float LOBE[LOBES] = {0.15f, 0.21f, 0.28f, 0.36f, 0.45f, 0.55f, 0.68f, 0.85f};
 
     // Glare of an ordinary non-metal surface next to a diffuse white one, for a surface tilted by "slope2" (squared
     // tangent) away from the direction that mirrors the flash into the lens. GGX, as the 3D viewer and game engines use.
-    static float glare(float roughness, float slope2) {
-        const float a2 = roughness * roughness * roughness * roughness, d = a2 + slope2;
+    // "uneven" is how much the slope varies inside the spot (its variance), which spreads the glare out.
+    static float glare(float roughness, float slope2, float uneven = 0) {
+        const float a2 = std::min(1.f, roughness * roughness * roughness * roughness + 2 * uneven), d = a2 + slope2;
         return 0.01f * a2 * (1 + slope2) * (1 + slope2) / (d * d);
     }
+
+    // The measured slopes are a little off themselves, by about this much (variance), which also spreads the glare.
+    static constexpr float WOBBLE = 0.008f;
 
     // Squared tangent of the angle between the surface and that mirror direction. (X, Y) is on the surface, (gx, gy) its
     // slope there, and (lx, ly) where the flash sits next to the lens, in units of the scan distance.
@@ -1300,21 +1342,36 @@ struct Merger::Impl {
         return (float)std::max(0.0, (hx * hx + hy * hy + hz * hz) * n / (dot * dot) - 1);
     }
 
+    // Brightness (as a logarithm) of a matte spot under the flash: distance and angle, which follow from where the phone
+    // was. What is left after this belongs to the flash's beam and the lens, and stays put in the picture.
+    static float lit(const Pose& p, double lx, double ly, double X, double Y, float gx, float gy) {
+        const double x = p.x - X + lx * p.right[0] + ly * p.down[0], y = p.y - Y + lx * p.right[1] + ly * p.down[1];
+        return (float)(std::log(std::clamp(1 - (gx * x + gy * y) / p.z, 0.3, 3.0) * p.z) - 1.5 * std::log(x * x + y * y + p.z * p.z));
+    }
+
     // Shiny spots flare up when the phone is right above them and calm down when it moves away, while matte spots only
     // follow the flash's own falloff. First this separates the two on the coarse cell grid, then it looks again at every
     // pixel. Spots that no shot saw from the right place borrow from similar looking places.
     void measureRoughness(const std::vector<Pose>& pose, const Mat& toPlane) {
         const int n = cw * ch, K = (int)lightHeads.size(), T = 6, N = T + K;
-        struct Obs { int view, cell; float weight, y, top; double t[6], X, Y; float s; };
+        struct Obs { int view, cell; float weight, y, top, fall; double t[6], X, Y; float s; };
         std::vector<Obs> obs;
         std::vector<std::vector<int>> at(n);
         // Typical slope of each cell, and how uneven it is.
-        std::vector<float> sx(n, 0), sy(n, 0);
+        std::vector<float> sx(n, 0), sy(n, 0), var(n, 0);
+        const Img soft = box(relief, 1);
         for (int y = 1; y < ch - 1; y++) for (int x = 1; x < cw - 1; x++) {
             const int a = x * CELL, b = y * CELL, d = CELL / 2;
             if (a + d >= CW || b + d >= CH) continue;
             sx[y * cw + x] = (relief.at(a + d, b) - relief.at(a - d, b)) / CELL;
             sy[y * cw + x] = (relief.at(a, b + d) - relief.at(a, b - d)) / CELL;
+            double sum = 0;
+            int c = 0;
+            for (int j = b - d + 2; j < b + d - 2; j += 3) for (int i = a - d + 2; i < a + d - 2; i += 3) {
+                const float gx = (soft.at(i + 1, j) - soft.at(i - 1, j)) / 2 - sx[y * cw + x], gy = (soft.at(i, j + 1) - soft.at(i, j - 1)) / 2 - sy[y * cw + x];
+                sum += gx * gx + gy * gy; c++;
+            }
+            var[y * cw + x] = (float)std::min(0.15, sum / c / 2);
         }
         for (int k = 0; k < K; k++) {
             const Frame& f = frames[lightHeads[k]];
@@ -1358,18 +1415,21 @@ struct Merger::Impl {
             for (int i = 0; i < T; i++) v += s.x[i] * o.t[i];
             return v;
         };
+        auto aim = [&](const State& s) {
+            for (auto& o : obs) o.fall = lit(pose[lightHeads[o.view]], s.lx, s.ly, o.X, o.Y, sx[o.cell], sy[o.cell]);
+        };
         // Splits brightness into flash falloff, shot exposure and surface color, with the current glare taken out.
         auto settle = [&](State& s, int rounds) {
             for (int it = 0; it < rounds; it++) {
                 std::vector<double> a = normal, b(N, 0), sum(n, 0), cnt(n, 0.05);
                 for (auto& o : obs) {
-                    const double y = o.weight * (o.y - o.s - s.albedo[o.cell]);
+                    const double y = o.weight * (o.y - o.fall - o.s - s.albedo[o.cell]);
                     for (int i = 0; i < T; i++) b[i] += o.t[i] * y;
                     b[T + o.view] += y;
                 }
                 if (!solve(a, b, N)) return;
                 s.x = b;
-                for (auto& o : obs) { sum[o.cell] += o.weight * (o.y - o.s - base(s, o)); cnt[o.cell] += o.weight; }
+                for (auto& o : obs) { sum[o.cell] += o.weight * (o.y - o.fall - o.s - base(s, o)); cnt[o.cell] += o.weight; }
                 for (int i = 0; i < n; i++) s.albedo[i] = sum[i] / cnt[i];
             }
         };
@@ -1380,7 +1440,15 @@ struct Merger::Impl {
             std::nth_element(v.begin(), v.begin() + k, v.end());
             s.unit = (float)(0.7 / std::exp(v[k]));    // The lightest parts are taken as nearly white, as in the color map.
         };
-        constexpr float NOISE = 0.045f;
+        constexpr float NOISE = 0.015f;
+        // Most surfaces are fairly matte, so assume that until the glare says otherwise.
+        auto habit = [](float v) { const float d = (v - 0.75f) / 0.25f; return 0.5f * d * d; };
+        float habitSpread = 0;
+        {
+            float p = 0, m = 0, mm = 0;
+            for (float v : LOBE) { const float g = std::exp(-habit(v)); p += g; m += g * v; mm += g * v * v; }
+            habitSpread = std::sqrt(mm / p - m * m / p / p);
+        }
         // How badly each roughness explains each cell.
         auto score = [&](const State& s, double lx, double ly, std::vector<std::array<float, LOBES>>& cost) {
             cost.assign(n, {});
@@ -1390,10 +1458,12 @@ struct Merger::Impl {
                     std::array<float, LOBES> sw{}, se{}, see{};
                     for (int i : at[q]) {
                         const Obs& o = obs[i];
-                        const float e0 = (float)(o.y - base(s, o)), room = (float)(o.top - base(s, o) - s.albedo[q]);
-                        const float t = tilt(pose[lightHeads[o.view]], lx, ly, o.X, o.Y, sx[q], sy[q]);
+                        const Pose& p = pose[lightHeads[o.view]];
+                        const float fall = lit(p, lx, ly, o.X, o.Y, sx[q], sy[q]) + (float)base(s, o);
+                        const float e0 = o.y - fall, room = o.top - fall - (float)s.albedo[q];
+                        const float t = tilt(p, lx, ly, o.X, o.Y, sx[q], sy[q]);
                         for (int k = 0; k < LOBES; k++) {
-                            const float e = e0 - std::min(std::log1p(glare(LOBE[k], t) / rho), std::max(0.05f, room));
+                            const float e = e0 - std::min(std::log1p(glare(LOBE[k], t, var[q]) / rho), std::max(0.05f, room));
                             sw[k] += o.weight; se[k] += o.weight * e; see[k] += o.weight * e * e;
                         }
                     }
@@ -1401,6 +1471,8 @@ struct Merger::Impl {
                 }
             });
         };
+        // A spot can only be judged if some shot nearly caught its mirror direction. Returns 0 to 1.
+        auto caught = [](float slope2) { return std::clamp((0.24f - std::sqrt(slope2)) / 0.12f, 0.f, 1.f); };
         auto choose = [&](State& s, const std::vector<std::array<float, LOBES>>& cost) {
             s.r.assign(n, 0.8f);
             s.sure.assign(n, 0);
@@ -1415,7 +1487,9 @@ struct Merger::Impl {
                         w += g;
                     }
                 float low = 1e30f;
-                for (float& v : c) { v /= w; low = std::min(low, v); }
+                // Neighbours partly repeat each other, so nine cells count as about three.
+                float plain = 1e30f;
+                for (int k = 0; k < LOBES; k++) { plain = std::min(plain, c[k] / w); c[k] = 3 * c[k] / w + habit(LOBE[k]); low = std::min(low, c[k]); }
                 float p = 0, m = 0, mm = 0;
                 for (int k = 0; k < LOBES; k++) {
                     const float g = std::exp(-(c[k] - low));
@@ -1423,16 +1497,18 @@ struct Merger::Impl {
                 }
                 m /= p; mm = std::sqrt(std::max(0.f, mm / p - m * m));
                 s.r[y * cw + x] = m;
-                // Without any evidence the spread is about 0.29.
-                s.sure[y * cw + x] = std::clamp(1.4f - mm / 0.16f, 0.f, 1.f);
-                s.cost += std::min(low, 20.f);
+                float near = 9;
+                for (int i : at[y * cw + x]) near = std::min(near, tilt(pose[lightHeads[obs[i].view]], s.lx, s.ly, obs[i].X, obs[i].Y, sx[y * cw + x], sy[y * cw + x]));
+                s.sure[y * cw + x] = std::clamp((habitSpread - mm) / (0.6f * habitSpread), 0.f, 1.f) * caught(near);
+                s.r[y * cw + x] = m = 0.75f + (m - 0.75f) * caught(near);
+                s.cost += std::min(plain, 20.f);
             }
         };
         auto spread = [&](State& s) {
             for (auto& o : obs) {
                 const float rho = std::max(0.02f, (float)std::exp(s.albedo[o.cell]) * s.unit);
-                const float room = (float)(o.top - base(s, o) - s.albedo[o.cell]);
-                const float g = std::log1p(glare(s.r[o.cell], tilt(pose[lightHeads[o.view]], s.lx, s.ly, o.X, o.Y, sx[o.cell], sy[o.cell])) / rho);
+                const float room = (float)(o.top - o.fall - base(s, o) - s.albedo[o.cell]);
+                const float g = std::log1p(glare(s.r[o.cell], tilt(pose[lightHeads[o.view]], s.lx, s.ly, o.X, o.Y, sx[o.cell], sy[o.cell]), var[o.cell]) / rho);
                 o.s = std::min(g, std::max(0.05f, room));
             }
         };
@@ -1444,6 +1520,7 @@ struct Merger::Impl {
             s.x.assign(N, 0);
             s.albedo.assign(n, 0);
             for (auto& o : obs) o.s = 0;
+            aim(s);
             settle(s, 20);
             scale(s);
             s.r.assign(n, start);
@@ -1465,6 +1542,7 @@ struct Merger::Impl {
                         if (c < low) { low = c; bx = x; by = y; }
                     }
                     s.lx = bx; s.ly = by;
+                    aim(s);
                 }
                 score(s, s.lx, s.ly, cost);
                 choose(s, cost);
@@ -1506,13 +1584,17 @@ struct Merger::Impl {
         stats.roughnessMeasured = covered > 0 ? sumS / covered : 0;
 
         // Now every pixel, starting from its cell's value.
+        flashX = best.lx; flashY = best.ly;
+        shiny = 0;
+        for (int q = 0; q < n; q++) if (!at[q].empty() && filled_[q] < 0.65f) shiny += 1 / covered;
         const int W = CW / 2, H = CH / 2;
         std::vector<Img> cost(LOBES);
         for (auto& c : cost) c = Img(W, H);
-        const Img soft = box(relief, 1);
         std::vector<float> albedo(n, 0);
         for (int q = 0; q < n; q++) if (!at[q].empty()) albedo[q] = (float)std::exp(best.albedo[q]);
         albedo = smooth(albedo, 0.7f);
+        white = albedo;
+        for (float& v : white) v = std::max(0.02f, v * best.unit);
         parallel(H, 64, [&](int y) {
             for (int x = 0; x < W; x++) {
                 const int cx = 2 * x, cy = 2 * y;
@@ -1540,37 +1622,36 @@ struct Merger::Impl {
                     }
                     const double p = 2.0 * u / hw - 1, q = (2.0 * v - hh) / hw, z = p * p + q * q;
                     const std::vector<double>& e = best.x;
-                    const float fall = (float)std::exp(e[T + k] + e[0] * p + e[1] * q + e[2] * p * p + e[3] * p * q + e[4] * q * q + e[5] * z * z);
+                    const float fall = (float)std::exp(lit(pose[lightHeads[k]], best.lx, best.ly, X, Y, gx, gy) + e[T + k] + e[0] * p + e[1] * q + e[2] * p * p + e[3] * p * q + e[4] * q * q + e[5] * z * z);
                     Seen& s = seen_[count++];
                     s.v = sum / 8 / fall * best.unit;
                     s.room = white ? std::max(0.f, s.v - rough0) : 1e9f;
                     s.t = tilt(pose[lightHeads[k]], best.lx, best.ly, X, Y, gx, gy);
-                    // Tilted surfaces catch less or more of the flash.
-                    const double dx = pose[lightHeads[k]].x - X, dy = pose[lightHeads[k]].y - Y, h = pose[lightHeads[k]].z;
-                    s.v /= (float)std::clamp(1 - (gx * dx + gy * dy) / h, 0.4, 2.0);
                     s.w = std::min(1.f, 0.1f + 4 * std::min({u, v, hw - 1 - u, hh - 1 - v}) / hh);
                 }
                 if (count < 2) continue;
-                const float noise = 0.10f * rough0 + 0.01f;
+                float near = 9;
+                for (int i = 0; i < count; i++) near = std::min(near, seen_[i].t);
+                const float noise = 0.10f * rough0 + 0.01f, count_ = caught(near);
                 for (int k = 0; k < LOBES; k++) {
                     float sw = 0, se = 0, see = 0;
                     for (int i = 0; i < count; i++) {
                         const Seen& s = seen_[i];
-                        const float e = s.v - std::min(glare(LOBE[k], s.t), s.room);
+                        const float e = s.v - std::min(glare(LOBE[k], s.t, WOBBLE), s.room);
                         sw += s.w; se += s.w * e; see += s.w * e * e;
                     }
-                    cost[k].at(x, y) = std::min(60.f, (see - se * se / sw) / (2 * noise * noise));
+                    cost[k].at(x, y) = count_ * std::min(60.f, (see - se * se / sw) / (2 * noise * noise));
                 }
             }
         });
-        for (auto& c : cost) c = box(box(c, 2), 1);
+        for (auto& c : cost) c = box(box(c, 3), 2);
         parallel(H, 64, [&](int y) {
             for (int x = 0; x < W; x++) {
                 const float r0 = cell(filled_, 2.f * x, 2.f * y);
                 float low = 1e30f, c[LOBES];
                 for (int k = 0; k < LOBES; k++) {
                     const float d = (LOBE[k] - r0) / 0.13f;
-                    c[k] = cost[k].at(x, y) + 0.5f * d * d;
+                    c[k] = 4 * cost[k].at(x, y) + 0.5f * d * d;
                     low = std::min(low, c[k]);
                 }
                 float p = 0, m = 0;

@@ -30,6 +30,8 @@ import kotlin.math.sin
 
 /** Shows a scan's color, normal, height and roughness maps on 3D shapes. */
 class ModelActivity : Activity() {
+    private companion object { const val PLANE = 2 }
+
     private class Maps(val color: Bitmap, val normal: Bitmap, val rough: Bitmap, val height: ByteBuffer, val hw: Int, val hh: Int,
                        val aspect: Double, val liftPerWidth: Double)
 
@@ -86,7 +88,12 @@ class ModelActivity : Activity() {
         }
         note = TextView(this).apply { textSize = 16f; setTextColor(Color.WHITE); setPadding(pad, pad, pad, pad); text = "Loading" }
 
-        val shapes = Models.NAMES.mapIndexed { i, name -> button(name) { shape = i; rebuild() }.also { shapeButtons += it } }
+        val shapes = Models.NAMES.mapIndexed { i, name -> button(name) {
+            // The plane has only one side to look at, so start with that side towards the light.
+            if ((i == PLANE) != (shape == PLANE)) if (i == PLANE) renderer.face(15f, -28f) else renderer.face(25f, 35f)
+            shape = i
+            rebuild()
+        }.also { shapeButtons += it } }
         val look = button("Look: textured") {}.apply {
             setOnClickListener {
                 renderer.look = (renderer.look + 1) % 3
@@ -189,7 +196,7 @@ class ModelActivity : Activity() {
                 note.text = "Drag to turn, pinch to zoom"
                 surface.queueEvent {
                     if (!renderer.hasMaps) renderer.setMaps(m.color, m.normal, m.rough, m.height, m.hw, m.hh)
-                    renderer.setMesh(mesh, across.toFloat(), up.toFloat(), (m.liftPerWidth / across).toFloat(), if (index == 2) 0.5f else 2f)
+                    renderer.setMesh(mesh, across.toFloat(), up.toFloat(), (m.liftPerWidth / across).toFloat(), if (index == PLANE) 0.5f else 2f)
                 }
                 surface.requestRender()
             }
@@ -207,7 +214,8 @@ class ModelActivity : Activity() {
         @Volatile var distance = 4.2f
         var hasMaps = false; private set
 
-        private val turn = FloatArray(16).also { Matrix.setIdentityM(it, 0); Matrix.rotateM(it, 0, 25f, 1f, 0f, 0f); Matrix.rotateM(it, 0, 35f, 0f, 1f, 0f) }
+        private val turn = FloatArray(16)
+        init { face(25f, 35f) }
         private var lightX = -0.7f
         private var lightY = 0.75f
         private var program = 0
@@ -222,6 +230,13 @@ class ModelActivity : Activity() {
         private var pendingMesh: (() -> Unit)? = null
         private var pendingMaps: (() -> Unit)? = null
         private val names = HashMap<String, Int>()
+
+        /** Starts over from a fixed angle, in degrees down and right. */
+        @Synchronized fun face(down: Float, right: Float) {
+            Matrix.setIdentityM(turn, 0)
+            Matrix.rotateM(turn, 0, down, 1f, 0f, 0f)
+            Matrix.rotateM(turn, 0, right, 0f, 1f, 0f)
+        }
 
         /** Turns around the screen's own axes, so dragging always feels the same. */
         @Synchronized fun turn(dx: Float, dy: Float) {

@@ -133,6 +133,8 @@ class ScanCamera(
 
     private var spin = 0f
     private var steadySince = 0L
+    private var anchorX = 0.0
+    private var anchorY = 0.0
     private var exposure = 0L
     private var iso = 0
     private val sharpness = ArrayList<Double>()
@@ -284,8 +286,14 @@ class ScanCamera(
         lastTrackX = tracker.x
         lastTrackY = tracker.y
 
-        val still = spin < 0.08f && tracker.speed * cmPerPx < 0.06
-        if (!still) steadySince = 0L else if (steadySince == 0L) steadySince = now
+        // Judge drift from where the pause began, because frame to frame readings jitter on low contrast surfaces.
+        val drifted = hypot(originX - anchorX, originY - anchorY) > 1.1 * cmPerPx
+        val still = spin < 0.08f && !drifted
+        if (!still) {
+            steadySince = 0L
+            anchorX = originX
+            anchorY = originY
+        } else if (steadySince == 0L) steadySince = now
         // A real move lasts longer than the buzz after a shot.
         if (still) stillAt = now else if (now - stillAt > 250) stirred = true
         val steady = steadySince != 0L && now - steadySince > 200
@@ -329,7 +337,7 @@ class ScanCamera(
                 val focused = af == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED
                 val late = now > focusDeadline
                 when {
-                    focused && (still || focusManual) -> shoot(r)
+                    focused && ((still && now - steadySince > 100) || focusManual) -> shoot(r)
                     late && focusManual -> shoot(r)
                     late -> {
                         releaseFocus()

@@ -49,6 +49,22 @@ inline float shrinkSweep(const uint8_t* raw, size_t stride, int w, int h, const 
     return (float)blown / ((size_t)gw * gh);
 }
 
+// Normals (OpenGL style, green up) from upright 16 bit heights. slope turns a difference of 1 between neighbours into a slope.
+// Eight bits cannot hold the slopes of a nearly flat surface, so those need a slope larger than the true one.
+inline void normalsFromHeight(const uint16_t* h, int w, int hgt, float slope, uint8_t* rgba, size_t stride) {
+    for (int y = 0; y < hgt; y++) for (int x = 0; x < w; x++) {
+        const size_t row = (size_t)y * w;
+        const float gx = ((float)h[row + std::min(x + 1, w - 1)] - h[row + std::max(x - 1, 0)]) / 2 * slope;
+        const float gy = ((float)h[(size_t)std::min(y + 1, hgt - 1) * w + x] - h[(size_t)std::max(y - 1, 0) * w + x]) / 2 * slope;
+        const float n = 1 / std::sqrt(gx * gx + gy * gy + 1);
+        uint8_t* o = rgba + (size_t)y * stride + (size_t)x * 4;
+        o[0] = (uint8_t)std::lround(127.5f - 127.5f * gx * n);
+        o[1] = (uint8_t)std::lround(127.5f + 127.5f * gy * n);
+        o[2] = (uint8_t)std::lround(127.5f + 127.5f * n);
+        o[3] = 255;
+    }
+}
+
 // A half size RGBA copy of a RAW photo: every 2 x 2 group of RAW pixels becomes one pixel.
 inline void shrinkPhoto(const Dng& r, uint8_t* rgba, size_t stride) {
     for (int y = 0; y < r.h / 2; y++) for (int x = 0; x < r.w / 2; x++) {

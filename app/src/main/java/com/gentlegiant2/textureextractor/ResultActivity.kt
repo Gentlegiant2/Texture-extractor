@@ -45,6 +45,7 @@ class ResultActivity : Activity() {
     private lateinit var save: Button
     private lateinit var again: Button
     private lateinit var export: Button
+    private lateinit var strength: Button
     private val ticker = Handler(Looper.getMainLooper())
     private var viewer: CompareView? = null
     private var result: ScanResult? = null
@@ -89,6 +90,7 @@ class ResultActivity : Activity() {
         save = button("Save to gallery") { saveToGallery() }
         again = button("Merge again") { begin() }
         export = button("Export test data") { startExport() }
+        strength = button("") { changeStrength() }
         labels()
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -96,7 +98,7 @@ class ResultActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             addView(info, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(stage, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            for (row in listOf(listOf(mapButton, cropButton), listOf(model, compare), listOf(save, again), listOf(export)))
+            for (row in listOf(listOf(mapButton, cropButton), listOf(model, compare), listOf(strength, save), listOf(again, export)))
                 addView(LinearLayout(context).apply {
                     for (b in row) addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -115,14 +117,35 @@ class ResultActivity : Activity() {
     private fun picture() = if (map == 0) 0 else map + 1
 
     private fun labels() {
+        strength.text = "Normals: ${result?.normalStrength ?: 1}x"
         mapButton.text = "Showing: ${MAPS[map]}"
         cropButton.text = if (crop) "Smart crop: on" else "Smart crop: off"
     }
 
     private fun buttons(ready: Boolean, retry: Boolean) {
-        for (b in listOf(mapButton, cropButton, model, compare, save)) b.isEnabled = ready
+        for (b in listOf(mapButton, cropButton, model, compare, save, strength)) b.isEnabled = ready
         export.isEnabled = ready && !ExportJob.isRunning()
         again.isEnabled = retry
+    }
+
+    /** Steps through 1, 2, 4 and 8 times the real steepness. Saving and 3D use the same map. */
+    private fun changeStrength() {
+        val r = result ?: return
+        val next = if (r.normalStrength >= 8) 1 else r.normalStrength * 2
+        buttons(ready = false, retry = false)
+        strength.text = "Working"
+        thread {
+            val problem = try { r.makeNormals(next); null
+            } catch (e: Exception) { "Could not change it: ${e.message ?: e}"
+            } catch (e: OutOfMemoryError) { "Not enough memory. Close other apps and try again" }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (problem != null) Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
+                viewer?.forget(2)
+                buttons(ready = true, retry = true)
+                labels()
+            }
+        }
     }
 
     private fun begin() {
@@ -164,6 +187,7 @@ class ResultActivity : Activity() {
             return
         }
         result = r
+        labels()
         info.text = "${intent.getStringExtra(TITLE)}: ${r.width} x ${r.height} (%.0f MP), used ".format(r.width.toLong() * r.height / 1e6) +
             "${r.positionsUsed} of ${r.positions} shots, ${r.seconds} s\n" +
             (if (r.guessed) "Relief is only guessed. Scan at least 3 positions to measure it\n"

@@ -26,6 +26,9 @@ class ScanResult(val dir: File) {
     val guessed = o.optBoolean("maps_guessed")
     val roughness = o.getDouble("roughness")
     val roughnessMeasured = o.getDouble("roughness_measured")
+    /** How much steeper than in reality the normal map is. */
+    var normalStrength = o.optInt("normal_strength", 1)
+        private set
     /** Sweep frames that helped, 0 if there was no sweep or none could be placed. */
     val sweepUsed = o.optInt("sweep_used")
     val whiteFromFlash = o.optBoolean("white_from_flash")
@@ -78,6 +81,22 @@ class ScanResult(val dir: File) {
             b.setPixels(row, 0, mapWidth, 0, y, mapWidth, 1)
         }
         return b
+    }
+
+    /** Draws the normal map again from the heights, at another strength. */
+    fun makeNormals(strength: Int) {
+        val b = Bitmap.createBitmap(mapWidth, mapHeight, Bitmap.Config.ARGB_8888)
+        try {
+            val h = RandomAccessFile(File(dir, MergeJob.HEIGHT), "r").use { it.channel.map(FileChannel.MapMode.READ_ONLY, 0, it.length()) }
+            check(NativeShrink.normals(h, (strength * heightRangeMm / 65535 / mmPerMapPixel).toFloat(), b)) { "the height map does not fit" }
+            val file = File(dir, "${MergeJob.NORMAL}.tmp")
+            check(file.outputStream().buffered().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }) { "writing failed" }
+            check(file.renameTo(File(dir, MergeJob.NORMAL))) { "saving failed" }
+        } finally {
+            b.recycle()
+        }
+        File(dir, "merge.json").writeText(o.put("normal_strength", strength).toString())
+        normalStrength = strength
     }
 
     /** Part of a picture, no larger than limit on its long side, flipped so row 0 is the bottom, as OpenGL wants. */

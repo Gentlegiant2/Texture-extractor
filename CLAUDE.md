@@ -73,6 +73,8 @@ Runs after `measureRelief` when at least 15 sweep frames found their place. Grid
 - `broadShape`: parallax with the leftover lens error solved as a pattern fixed in the picture. A gentle bend over the whole scan
   cannot be told from lens error and is removed. Only what two halves of the frames agree on is kept.
 - `cleanColor`: photos lose their vote where they glare, and glare left over is subtracted.
+Normals are calculated from the 16 bit height at 1, 2, 4 or 8 times the real slope (`normal_strength`), chosen from the usual
+slope: 8 bits round slopes under about 0.01 to flat, and glossy paint pebbles lean only about 0.01.
 Built with `-DMERGE_LOG`, the environment variable `SHINE=1` prints the measurements.
 First real scan (glossy white door): height range 3.5 mm -> 0.26 mm, flash spots and lamp reflections gone from the color.
 Simulated with room light and sweep, relief fine/mid/broad: matte 0.92/0.97/0.94, rough 0.30 0.68/0.88/0.91 (photos alone

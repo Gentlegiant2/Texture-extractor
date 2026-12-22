@@ -133,12 +133,17 @@ object MergeJob {
             val s = merger.stats(handle)
             val mapW = s[11].toInt()
             val mapH = s[12].toInt()
+            var strength = 1
             val normal = Bitmap.createBitmap(mapW, mapH, Bitmap.Config.ARGB_8888)
             try {
                 val height = ByteBuffer.allocateDirect(mapW * mapH * 2)
                 val rough = ByteBuffer.allocateDirect(mapW * mapH)
                 if (!merger.maps(handle, normal, height, rough)) return "Could not make the normal map"
                 FileOutputStream(File(d, HEIGHT)).channel.use { c -> while (height.hasRemaining()) c.write(height) }
+                // Nearly flat surfaces get stronger normals, or eight bits would round them away.
+                strength = when { s[20] < 0.009 -> 8; s[20] < 0.018 -> 4; s[20] < 0.035 -> 2; else -> 1 }
+                val slope = (strength * s[13] / 65535 / s[15]).toFloat()
+                if (strength > 1 && !NativeShrink.normals(height, slope, normal)) return "Could not make the normal map"
                 val ok = File(d, NORMAL).outputStream().buffered().use { normal.compress(Bitmap.CompressFormat.PNG, 100, it) }
                 if (!ok) return "Could not save the normal map"
                 val row = IntArray(mapW)
@@ -167,7 +172,7 @@ object MergeJob {
                     .put("crop", JSONArray(s.slice(7..10).map { it.toInt() }))
                     .put("map_width", mapW).put("map_height", mapH)
                     .put("height_range_mm", s[13]).put("maps_guessed", s[14] > 0).put("mm_per_map_pixel", s[15])
-                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("sweep_used", s[19].toInt()).put("engine", ENGINE)
+                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("sweep_used", s[19].toInt()).put("normal_strength", strength).put("engine", ENGINE)
                     .put("seconds", (SystemClock.elapsedRealtime() - started) / 1000).toString())
                 // The merged image goes last, because its presence means the result is complete.
                 if (!single.renameTo(File(d, SINGLE)) || !merged.renameTo(File(d, MERGED))) return "Could not save the merged image"

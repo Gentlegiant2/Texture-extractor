@@ -2360,6 +2360,8 @@ struct Merger::Impl {
         const float r0 = std::max(0.25f, typical);
         float prior = 1 / (0.3f * 0.3f);
         Img A(W, H), B(W, H), C(W, H), P(W, H), Q(W, H);
+        // How strongly glints flicker around the glare shows how steep the small bumps are, wherever they may be.
+        std::vector<std::array<double, 2>> glint(H, std::array<double, 2>{});
         parallel(H, 64, [&](int y) {
             static thread_local std::vector<std::vector<Look>> row;
             static thread_local std::vector<float> us, vs;
@@ -2373,6 +2375,15 @@ struct Merger::Impl {
                     const float g = o.flash * lobe(r0, o.t), d = 2 * o.flash * lobeSlope(r0, o.t) * (1 + o.t);
                     l.push_back({o.value - r * o.aa - o.fine, o.aa, r * o.flash * o.sx - d * o.hx, r * o.flash * o.sy - d * o.hy,
                                  (0.015f * r + 0.35f * uneven.at(x, y)) * o.aa + 0.35f * g + 0.0006f + o.lamp});
+                }
+                for (size_t k = 0, i = 0; k < row[x].size(); k++) {
+                    const Look& o = row[x][k];
+                    if (o.fine >= 100) continue;
+                    const T& t = l[i++];
+                    const float g = o.flash * lobe(r0, o.t), tan2 = o.t;
+                    if (tan2 < 0.0016f || tan2 > 0.02f || g < 0.25f * r * o.aa || o.lamp > 0.003f || uneven.at(x, y) > 0.02f * r) continue;
+                    const double e = std::min(std::fabs(t.e), 2 * g), n = (0.015 * r + 0.5 * uneven.at(x, y)) * o.aa + 0.0006, w = 1 / ((double)g * g);
+                    glint[y][0] += w * (e * e - n * n); glint[y][1] += w * (t.x * t.x + t.y * t.y) / 2;
                 }
                 if (l.size() < 5) continue;
                 double p = 0, q = 0, c = 0, a11 = 0, a12 = 0, a22 = 0, g1 = 0, g2 = 0;
@@ -2484,6 +2495,13 @@ struct Merger::Impl {
             rz = next;
             for (size_t i = 0; i < n; i++) p.d[i] = z.d[i] + be * p.d[i];
         }
+        double a = 0, b = 0, have = 0, count = 0;
+        for (auto& g : glint) { a += g[0]; b += g[1]; }
+        for (int y = 2; y < H - 2; y += 2) for (int x = 2; x < W - 2; x += 2) if (A.at(x, y) > 0) {
+            const double u = h.at(x, y) - h.at(x + 1, y), v = h.at(x, y) - h.at(x, y + 1);
+            have += u * u + v * v; count += 2;
+        }
+        if (LOG) printf("bumps: glints say %.4f, found %.4f from %.0f\n", b > 0 ? std::sqrt(std::max(0.0, a / b)) : 0, std::sqrt(have / std::max(1.0, count)), b);
     }
 
     // Broad shapes: raised spots slide differently between views. What is left of the lens's distortion slides too, but
@@ -2897,6 +2915,13 @@ struct Merger::Impl {
         heightLow = v[(size_t)((v.size() - 1) * 0.0005)];
         heightHigh = std::max(v[(size_t)((v.size() - 1) * 0.9995)], heightLow + 0.01f);
         stats.heightRange = (heightHigh - heightLow) * stats.mmPerMapPixel;
+        std::vector<float> s;
+        for (int y = 2; y < CH - 2; y += 5) for (int x = 2; x < CW - 2; x += 5)
+            if (seen[(size_t)std::min(ch - 1, (y + CELL / 2) / CELL) * cw + std::min(cw - 1, (x + CELL / 2) / CELL)])
+                s.push_back(std::hypot(relief.at(x + 1, y) - relief.at(x - 1, y), relief.at(x, y + 1) - relief.at(x, y - 1)) / 2);
+        if (s.size() < 100) return;
+        std::nth_element(s.begin(), s.begin() + s.size() / 2, s.end());
+        stats.steepness = s[s.size() / 2];
     }
 
     // Largest rectangle of cells that are covered and not marked.

@@ -85,12 +85,12 @@ Java_com_gentlegiant2_textureextractor_NativeMerger_prepare(JNIEnv* env, jobject
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_gentlegiant2_textureextractor_NativeMerger_stats(JNIEnv* env, jobject, jlong h) {
     const MergeStats& s = get(h)->stats();
-    const jdouble v[20] = {(double)s.positions, (double)s.positionsUsed, (double)s.framesUsed, (double)s.width, (double)s.height, s.scale, s.whiteFromFlash ? 1.0 : 0.0,
+    const jdouble v[21] = {(double)s.positions, (double)s.positionsUsed, (double)s.framesUsed, (double)s.width, (double)s.height, s.scale, s.whiteFromFlash ? 1.0 : 0.0,
         (double)s.crop[0], (double)s.crop[1], (double)s.crop[2], (double)s.crop[3], (double)s.mapWidth, (double)s.mapHeight,
         s.heightRange, s.mapsGuessed ? 1.0 : 0.0, s.mmPerMapPixel,
-        s.roughness, s.roughnessMeasured, s.lensCorrected ? 1.0 : 0.0, (double)s.sweepUsed};
-    jdoubleArray a = env->NewDoubleArray(20);
-    if (a) env->SetDoubleArrayRegion(a, 0, 20, v);
+        s.roughness, s.roughnessMeasured, s.lensCorrected ? 1.0 : 0.0, (double)s.sweepUsed, s.steepness};
+    jdoubleArray a = env->NewDoubleArray(21);
+    if (a) env->SetDoubleArrayRegion(a, 0, 21, v);
     return a;
 }
 
@@ -175,6 +175,20 @@ Java_com_gentlegiant2_textureextractor_NativeShrink_photo(JNIEnv* env, jobject, 
         (int)info.width != r.w / 2 || (int)info.height != r.h / 2) return JNI_FALSE;
     if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0) return JNI_FALSE;
     shrinkPhoto(r, (uint8_t*)pixels, info.stride);
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return JNI_TRUE;
+}
+
+// height is a direct buffer with two bytes per pixel of the bitmap.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_gentlegiant2_textureextractor_NativeShrink_normals(JNIEnv* env, jobject, jobject height, jfloat slope, jobject bitmap) {
+    AndroidBitmapInfo info;
+    void* pixels = nullptr;
+    const auto* h = (const uint16_t*)env->GetDirectBufferAddress(height);
+    if (!h || AndroidBitmap_getInfo(env, bitmap, &info) != 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        env->GetDirectBufferCapacity(height) < (jlong)info.width * info.height * 2) return JNI_FALSE;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != 0) return JNI_FALSE;
+    normalsFromHeight(h, (int)info.width, (int)info.height, slope, (uint8_t*)pixels, info.stride);
     AndroidBitmap_unlockPixels(env, bitmap);
     return JNI_TRUE;
 }

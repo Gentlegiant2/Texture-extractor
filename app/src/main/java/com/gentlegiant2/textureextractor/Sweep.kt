@@ -12,6 +12,7 @@ object NativeShrink {
     external fun sweep(raw: ByteBuffer, stride: Int, w: Int, h: Int, filter: IntArray, black: FloatArray, white: Float, out: ByteArray): Float
     external fun size(path: String): IntArray?
     external fun photo(path: String, bitmap: Bitmap): Boolean
+    external fun normals(height: ByteBuffer, slope: Float, bitmap: Bitmap): Boolean
 }
 
 /**

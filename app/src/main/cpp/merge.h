@@ -44,6 +44,7 @@ struct MergeStats {
     double heightRange = 0;      // Millimeters between height 0 and 65535.
     double roughness = 1;        // Typical roughness, 0 mirror to 1 matte.
     double roughnessMeasured = 0;    // Share of the scan where the glare was seen well enough to measure it.
+    double steepness = 0;        // Usual slope of the relief, where 1 is 45 degrees.
     int sweepUsed = 0;           // Sweep frames that found their place.
     bool lensCorrected = false;  // The reported lens distortion made the shots fit together better.
     bool mapsGuessed = false;    // Too few positions to measure relief, so it is guessed from brightness.

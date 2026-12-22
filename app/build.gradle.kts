@@ -11,7 +11,7 @@ android {
 
     defaultConfig {
         applicationId = "com.gentlegiant2.textureextractor"
-        minSdk = 26
+        minSdk = 31
         targetSdk = 36
         versionCode = buildNumber
         versionName = "0.$buildNumber"

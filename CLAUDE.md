@@ -18,7 +18,8 @@ textures with normal and height maps. Target phone: Galaxy S26 Ultra.
 - Reject blurry shots. Keep the RAW files so scans can be reprocessed, with an easy way to delete them.
 
 ## Roadmap
-Camera check (done) -> guided capture (done) -> merge of the whole area (done) -> normals, height, smart crop, 3D viewer (done) -> roughness, close-up mode, lens correction (0.7) -> seamless tiling
+Camera check (done) -> guided capture (done) -> merge of the whole area (done) -> normals, height, smart crop, 3D viewer (done) -> roughness, close-up mode, lens correction (0.7) -> shine sweep capture and test data export (0.8) ->
+roughness from the sweep, flat floors stay flat, no steps at shot edges, sharper color (0.9) -> seamless tiling
 
 ## Merge (app/src/main/cpp)
 `merge.cpp` is plain C++ with no Android code, so it can be compiled and tested on a computer.
@@ -52,6 +53,19 @@ measured). Glare is then taken out of the shading and relief is solved again. Th
 Simulated: true 0.80 / 0.70 / 0.50 / 0.35 / 0.30 read 0.75 / 0.66 / 0.54 / 0.41 / 0.37 in well covered areas. Very glossy
 surfaces still hurt fine relief (0.97 matte, 0.89 satin, about 0.7 glossy). Metals are not handled: they read as glossy.
 
+**On the first real scan (a flat painted concrete floor, 0.7) this failed:** roughness showed one blob per shot, height showed
+false hills and steps at shot edges, normals were weak with noisy corners, and color looked soft with a few smeared
+patches. The simulations are too clean, so tune on exported real scans.
+
+## Shine sweep (Sweep.kt, sweepStep in ScanCamera.kt, shrink.h)
+Optional, after at least 3 photos. While the phone moves, dark short RAW frames are taken every 0.45 brush widths, averaged
+down (green 1020x765, red and blue 510x382) and stored as `255*sqrt(level)`, 255 = blown out. The merge does not use them yet.
+
+## Test data export (ExportJob.kt)
+Zip parts of at most about 24 MB in Download/Texture Extractor: the json files, `pNNN_lit1.jpg` and `pNNN_dark.jpg` (each 2x2 RAW
+group is one pixel, same coding) and `sweep-NNNN.jpg` (NNNN is the line in sweep.jsonl). A RAW mosaic rebuilt from the photos
+merges almost identically (fine relief 0.998), so real scans can be tested on a computer.
+
 ## Smart crop (findTexture in merge.cpp)
 Finds clear borders on a 32 px grid (color, brightness, grain, height), takes the largest region as the texture, joins
 similar regions (bricks), and returns the largest rectangle without anything else. It is a stored rectangle, so the
@@ -64,7 +78,8 @@ Repeats are mirrored in the shader to hide seams.
 ## Scan files
 `<external files>/scans/<yyyyMMdd-HHmmss>/`: `scan.json` (lens data), `shots.jsonl` (one line per position),
 `pNNN_litN.dng`, `pNNN_dark.dng`, `thumb.jpg`,
-`merged.jpg`, `single.jpg` (one frame per spot, same size), `normal.png`, `roughness.png`, `height.r16` (16 bit) and `merge.json`. Tracked x/y are rough cm, right and up as seen on screen.
+`merged.jpg`, `single.jpg` (one frame per spot, same size), `normal.png`, `roughness.png`, `height.r16` (16 bit) and `merge.json`,
+`sweep.bin`, `sweep.jsonl`, `sweep.json` if swept. Tracked x/y are rough cm, right and up as seen on screen.
 
 ## How testing works
 Push to `main` -> GitHub Actions (`.github/workflows/build.yml`) builds a signed APK and

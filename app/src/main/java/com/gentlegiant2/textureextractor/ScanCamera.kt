@@ -187,6 +187,8 @@ class ScanCamera(
                 sweepIso = isoRange.clamp((total / sweepTime).toInt())
                 if (total / sweepTime < isoRange.lower) sweepTime = cc.get(CC.SENSOR_INFO_EXPOSURE_TIME_RANGE)!!.clamp((total / isoRange.lower).toLong())
                 sweepX = 1e9
+                // A focus lock meant for a photo would otherwise last the whole sweep.
+                if (phase == Phase.FOCUSING) { guard { releaseFocus() }; phase = Phase.IDLE }
                 saver.execute {
                     val n = try { sweepStore.prepare() } catch (e: Exception) { -1 }
                     handler.post {

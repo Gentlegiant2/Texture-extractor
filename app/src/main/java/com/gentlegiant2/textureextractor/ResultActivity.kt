@@ -50,7 +50,7 @@ class ResultActivity : Activity() {
         }
         stage = FrameLayout(this)
         compare = Button(this).apply {
-            text = "Hold to see one single shot"
+            text = "Hold to see it without merging"
             setOnTouchListener { v, e ->
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> { viewer?.index = 1; v.isPressed = true }
@@ -74,7 +74,7 @@ class ResultActivity : Activity() {
                 addView(again, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         })
-        if (MergeJob.isRunning(dir)) watch() else if (File(dir, MergeJob.MERGED).exists()) show() else begin()
+        if (MergeJob.isRunning(dir)) watch() else if (MergeJob.isReady(dir)) show() else begin()
     }
 
     override fun onDestroy() { ticker.removeCallbacksAndMessages(null); super.onDestroy() }
@@ -123,7 +123,8 @@ class ResultActivity : Activity() {
             val mp = o.getLong("width") * o.getLong("height") / 1e6
             "${intent.getStringExtra(TITLE)}: ${o.getInt("width")} x ${o.getInt("height")} (%.0f MP)\n".format(mp) +
                 "Used ${o.getInt("positions_used")} of ${o.getInt("positions")} shots, " +
-                "${o.getInt("frames_used")} RAW frames, ${o.getInt("seconds")} s"
+                "${o.getInt("frames_used")} RAW frames, ${o.getInt("seconds")} s\n" +
+                "Pinch or double-tap to zoom, then drag to move around"
         } catch (e: Exception) { "Merged" }
         stage.removeAllViews()
         viewer = CompareView(this, listOf(File(dir, MergeJob.MERGED), File(dir, MergeJob.SINGLE))).also {

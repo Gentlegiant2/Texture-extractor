@@ -41,9 +41,9 @@ Java_com_gentlegiant2_textureextractor_NativeMerger_prepare(JNIEnv* env, jobject
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_gentlegiant2_textureextractor_NativeMerger_stats(JNIEnv* env, jobject, jlong h) {
     const MergeStats& s = get(h)->stats();
-    const jdouble v[6] = {(double)s.positions, (double)s.positionsUsed, (double)s.framesUsed, (double)s.width, (double)s.height, s.scale};
-    jdoubleArray a = env->NewDoubleArray(6);
-    if (a) env->SetDoubleArrayRegion(a, 0, 6, v);
+    const jdouble v[7] = {(double)s.positions, (double)s.positionsUsed, (double)s.framesUsed, (double)s.width, (double)s.height, s.scale, s.whiteFromFlash ? 1.0 : 0.0};
+    jdoubleArray a = env->NewDoubleArray(7);
+    if (a) env->SetDoubleArrayRegion(a, 0, 7, v);
     return a;
 }
 

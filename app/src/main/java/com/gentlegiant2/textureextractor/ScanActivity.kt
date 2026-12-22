@@ -150,16 +150,14 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             val advice = if (it < 12) ", back up a bit" else if (it > 19) ", closer for more detail" else ""
             "\nabout ${it.toInt()} cm$advice"
         } ?: ""
-        status.text = message + distance + if (tooFar(x, y)) "\nToo far from the other shots. Move back" else ""
+        status.text = message + distance + if (tooFar(x, y)) "\nToo far from your last area. Move back a little" else ""
         map.move(x, y)
     }
 
-    /** Shots that barely overlap the rest cannot add detail to them. */
+    /** A shot has to overlap a neighbour by about half, or it cannot be joined on. */
     private fun tooFar(x: Double, y: Double): Boolean {
         if (shots.isEmpty()) return false
-        val cx = shots.map { it.first }.sorted()[shots.size / 2]
-        val cy = shots.map { it.second }.sorted()[shots.size / 2]
-        return hypot(x - cx, y - cy) > 10
+        return shots.minOf { hypot(x - it.first, y - it.second) } > 7
     }
 
     override fun onShot(shots: List<Pair<Double, Double>>, detail: Bitmap) = runOnUiThread {

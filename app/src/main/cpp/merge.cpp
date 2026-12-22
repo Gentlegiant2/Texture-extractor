@@ -10,6 +10,7 @@
 #include <thread>
 
 // Coordinates: "full" is RAW pixels. "half" is the 2x2-binned image, where full = 2 * half + 0.5.
+// The canvas is the whole scanned area, in half pixels of the reference shot, shifted so it starts at 0.
 namespace {
 
 constexpr int NODE = 16;      // Spacing of the local alignment grid, in half pixels.
@@ -87,7 +88,7 @@ Img contrast(const Img& y) {
     return o;
 }
 
-// ---- Homography: reference half pixels to frame half pixels ----
+// ---- Homography ----
 
 using Mat = std::array<double, 9>;
 
@@ -97,6 +98,21 @@ inline bool apply(const Mat& m, double x, double y, double& u, double& v) {
     u = (m[0] * x + m[1] * y + m[2]) / w;
     v = (m[3] * x + m[4] * y + m[5]) / w;
     return true;
+}
+
+Mat mul(const Mat& a, const Mat& b) {
+    Mat o{};
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) for (int k = 0; k < 3; k++) o[i * 3 + j] += a[i * 3 + k] * b[k * 3 + j];
+    return o;
+}
+
+Mat inverse(const Mat& m) {
+    Mat o = {m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
+             m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
+             m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3]};
+    const double d = o[8];   // Any scale works, so keep the last entry at 1.
+    if (std::fabs(d) > 1e-12) for (double& v : o) v /= d;
+    return o;
 }
 
 bool solve(std::vector<double>& a, std::vector<double>& b, int n) {
@@ -236,8 +252,10 @@ std::vector<Match> match(const std::vector<Feature>& a, const std::vector<Featur
     return m;
 }
 
-int ransac(const std::vector<Match>& m, int w, int h, Mat& best) {
-    if (m.size() < 12) return 0;
+// Returns the matches that agree on one homography.
+std::vector<Match> ransac(const std::vector<Match>& m, int w, int h) {
+    if (m.size() < 12) return {};
+    Mat best{};
     std::mt19937 rng(7);
     const double tol = 4;
     int most = 0;
@@ -264,7 +282,9 @@ int ransac(const std::vector<Match>& m, int w, int h, Mat& best) {
         best = H;
         most = (int)in.size();
     }
-    return most;
+    std::vector<Match> out;
+    if (most >= 8) for (int i : inliers(best, tol)) out.push_back(m[i]);
+    return out;
 }
 
 // ---- Local alignment ----
@@ -391,27 +411,33 @@ struct Frame {
     int position = 0;
     double hintX = 0, hintY = 0;      // Expected content shift from the reference, in half pixels.
     bool sharpest = false, used = false;
-    Mat H{1, 0, 0, 0, 1, 0, 0, 0, 1};
-    Flow flow;
-    std::vector<float> gain[3];       // Multiplies this frame to match the reference, per cell.
-    double exposureScale = 1;
+    Mat H{1, 0, 0, 0, 1, 0, 0, 0, 1}; // Canvas to frame, in half pixels.
+    int ox = 0, oy = 0, bw = 0, bh = 0;  // The part of the canvas this frame covers. ox and oy are multiples of NODE.
+    Flow flow;                        // Local corrections, relative to (ox, oy).
+    std::vector<float> gain[3];       // Evens out this frame's lighting, per canvas cell.
 
     inline void toFrame(float hx, float hy, float& u, float& v) const {
         float fx, fy;
-        flow.at(hx, hy, fx, fy);
+        flow.at(hx - ox, hy - oy, fx, fy);
         double a, b;
         apply(H, hx + fx, hy + fy, a, b);
         u = (float)a; v = (float)b;
     }
+    bool covers(float x0, float y0, float x1, float y1) const {
+        return used && x1 >= ox && y1 >= oy && x0 < ox + bw && y0 < oy + bh;
+    }
 };
 
-Img warp(const Img& src, const Frame& f, int w, int h) {
-    Img o(w, h);
-    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
-        float u, v;
-        f.toFrame((float)x, (float)y, u, v);
-        o.at(x, y) = src.bilinear(u, v);
-    }
+// The frame as seen from the canvas, for the part it covers.
+Img warp(const Img& src, const Frame& f) {
+    Img o(f.bw, f.bh);
+    parallel(f.bh, 16, [&](int y) {
+        for (int x = 0; x < f.bw; x++) {
+            float u, v;
+            f.toFrame((float)(x + f.ox), (float)(y + f.oy), u, v);
+            o.at(x, y) = src.bilinear(u, v);
+        }
+    });
     return o;
 }
 
@@ -420,15 +446,21 @@ inline float toSrgb(float v) {
     return v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f;
 }
 
+struct View { int x0 = 0, y0 = 0, w = 0, h = 0; std::vector<int16_t> d; std::vector<uint8_t> trust; };
+constexpr int16_t NONE = INT16_MIN;
+
 } // namespace
 
 struct Merger::Impl {
     MergeStats stats;
     std::vector<Frame> frames;
     int ref = -1;
-    int w = 0, h = 0, hw = 0, hh = 0, cw = 0, ch = 0;
-    std::map<int, std::vector<uint8_t>> trust;   // Per position, in reference half pixels.
-    std::array<std::vector<float>, 3> flat;      // Evens out the reference's lighting, per cell.
+    int w = 0, h = 0, hw = 0, hh = 0;   // One RAW frame, full and half size.
+    int CW = 0, CH = 0, cw = 0, ch = 0; // Canvas in half pixels and in cells.
+    std::map<int, View> views;          // Per position.
+    Img mosaic;                         // Contrast image of everything placed so far.
+    std::vector<uint8_t> filled;
+    std::vector<float> depth;           // How many frames cover each cell.
     double color[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     std::vector<float> curve;
 
@@ -438,120 +470,301 @@ struct Merger::Impl {
         return u >= margin && v >= margin && u < hw - 1 - margin && v < hh - 1 - margin;
     }
 
-    bool align(Frame& f, const Pyramid& R, const std::vector<Feature>& features) const {
-        Img luma = halfLuma(*f.raw);
-        Img con = contrast(luma);
-        Img quarter = box(down(con), 1);
-        auto pts = corners(quarter);
+    // ---- Rough placement: match every shot with its neighbours, then settle all of them together ----
 
-        // Quarter pixels: half = 2 * quarter + 0.5.
-        const double hx = f.hintX / 2, hy = f.hintY / 2;
-        Mat Q{};
-        int found = 0;
-        const int need = 20;
-        auto attempt = [&](double turn, double radius) {
-            Mat H;
-            int n = ransac(match(features, describe(quarter, pts, turn), hx, hy, radius), quarter.w, quarter.h, H);
-            if (n > found) { found = n; Q = H; }
+    struct Spot { Img quarter; std::vector<std::pair<float, float>> pts; std::vector<Feature> features; };
+    struct Link { int a, b; std::vector<Match> m; };   // Matches run from a to b, in quarter pixels.
+
+    Spot describeFrame(const Frame& f) const {
+        Spot s;
+        s.quarter = box(down(contrast(halfLuma(*f.raw))), 1);
+        s.pts = corners(s.quarter);
+        s.features = describe(s.quarter, s.pts, 0);
+        return s;
+    }
+
+    static constexpr size_t NEED = 20;
+
+    std::vector<Match> link(const Frame& a, const Spot& sa, const Frame& b, const Spot& sb, bool thorough) const {
+        const int qw = sa.quarter.w, qh = sa.quarter.h;
+        const double hx = (b.hintX - a.hintX) / 2, hy = (b.hintY - a.hintY) / 2;
+        auto best = ransac(match(sa.features, sb.features, hx, hy, qw * 0.2), qw, qh);
+        if (best.size() >= NEED || !thorough) return best;
+        auto attempt = [&](double turn) {
+            auto m = ransac(match(sa.features, turn == 0 ? sb.features : describe(sb.quarter, sb.pts, turn), 0, 0, 0), qw, qh);
+            if (m.size() > best.size()) best = std::move(m);
         };
-        attempt(0, quarter.w * 0.2);
-        if (found < need) attempt(0, 0);
+        attempt(0);
         // The phone may have been turned between shots.
-        for (int k = 1; k <= 6 && found < need; k++) {
-            attempt(k * M_PI / 6, 0);
-            if (found < need && k < 6) attempt(-k * M_PI / 6, 0);
+        for (int k = 1; k <= 6 && best.size() < NEED; k++) {
+            attempt(k * M_PI / 6);
+            if (best.size() < NEED && k < 6) attempt(-k * M_PI / 6);
         }
-        if (found < need) return false;
-        // H = S * Q * S^-1, where S turns quarter pixels into half pixels.
-        auto mul = [](const Mat& a, const Mat& b) {
-            Mat o{};
-            for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) for (int k = 0; k < 3; k++) o[i * 3 + j] += a[i * 3 + k] * b[k * 3 + j];
-            return o;
-        };
-        f.H = mul(mul({2, 0, 0.5, 0, 2, 0.5, 0, 0, 1}, Q), {0.5, 0, -0.25, 0, 0.5, -0.25, 0, 0, 1});
+        return best;
+    }
 
-        Flow& w = f.flow;
-        w.w = hw / NODE + 1; w.h = hh / NODE + 1;
-        const int n = w.w * w.h;
-        w.x.assign(n, 0); w.y.assign(n, 0); w.ok.assign(n, 0);
-        auto nodeInside = [&](int x, int y, float m) { return inside(f, (float)x * NODE, (float)y * NODE, m); };
+    // Sets H for every frame it can place and sizes the canvas. "heads" are the sharpest frames of each position.
+    std::vector<int> place(const std::vector<int>& heads, const std::vector<Spot>& spots, const std::atomic<bool>& stop) {
+        const int K = (int)heads.size();
+        int root = 0;
+        for (int i = 0; i < K; i++) if (heads[i] == ref) root = i;
+        std::vector<std::pair<int, int>> pairs;
+        for (int i = 0; i < K; i++) {
+            std::vector<std::pair<double, int>> near;
+            for (int j = 0; j < K; j++) if (j != i)
+                near.push_back({std::hypot(frames[heads[i]].hintX - frames[heads[j]].hintX, frames[heads[i]].hintY - frames[heads[j]].hintY), j});
+            std::sort(near.begin(), near.end());
+            for (int n = 0; n < std::min(8, (int)near.size()); n++) pairs.push_back(std::minmax(i, near[n].second));
+            if (i) pairs.push_back({i - 1, i});
+        }
+        std::sort(pairs.begin(), pairs.end());
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+        std::vector<Link> links(pairs.size());
+        parallel((int)pairs.size(), 16, [&](int i) {
+            if (stop) return;
+            auto [a, b] = pairs[i];
+            links[i] = {a, b, link(frames[heads[a]], spots[a], frames[heads[b]], spots[b], false)};
+        });
 
-        Pyramid P = pyramid(warp(con, f, hw, hh));
-        for (int y = 0; y < w.h; y++) for (int x = 0; x < w.w; x++) {
-            int k = y * w.w + x, cx = x * NODE / 4, cy = y * NODE / 4;
-            if (!nodeInside(x, y, 24)) continue;
-            float best = 0.3f; int bx = 0, by = 0; bool any = false;
-            for (int j = -5; j <= 5; j++) for (int i = -5; i <= 5; i++) {
-                float s = ncc(R.l[2], P.l[2], cx, cy, i, j, 5) - 0.01f * std::hypot((float)i, (float)j);
-                if (s > best) { best = s; bx = i; by = j; any = true; }
+        const int qw = spots[root].quarter.w, qh = spots[root].quarter.h;
+        std::vector<Mat> G(K);          // Frame to reference, in quarter pixels.
+        std::vector<char> placed(K, 0), tried(K, 0);
+        G[root] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        placed[root] = 1;
+        // Where the already placed neighbours say this frame's points belong.
+        auto targets = [&](int k) {
+            std::vector<Match> t;
+            for (auto& l : links) {
+                if (l.m.size() < NEED || (l.a != k && l.b != k)) continue;
+                const int o = l.a == k ? l.b : l.a;
+                if (!placed[o]) continue;
+                for (auto& m : l.m) {
+                    double x, y, sx = l.a == k ? m.x : m.u, sy = l.a == k ? m.y : m.v;
+                    if (apply(G[o], l.a == k ? m.u : m.x, l.a == k ? m.v : m.y, x, y)) t.push_back({sx, sy, x, y});
+                }
             }
-            if (any) { w.x[k] = bx * 4.f; w.y[k] = by * 4.f; w.ok[k] = 1; }
+            return t;
+        };
+        auto settle = [&](int k) {
+            auto t = targets(k);
+            Mat g;
+            if (t.size() < NEED) return false;
+            std::vector<int> all(t.size());
+            for (size_t i = 0; i < t.size(); i++) all[i] = (int)i;
+            if (!fit(t, all, qw, g) || !plausible(g, qw, qh)) return false;
+            // Refit without the points that disagree.
+            std::vector<int> good;
+            for (int i : all) {
+                double u, v;
+                if (apply(g, t[i].x, t[i].y, u, v) && std::hypot(u - t[i].u, v - t[i].v) < 5) good.push_back(i);
+            }
+            if (good.size() < NEED || !fit(t, good, qw, g) || !plausible(g, qw, qh)) return false;
+            G[k] = g;
+            return true;
+        };
+        std::vector<int> order = {root};
+        for (;;) {
+            int next = -1;
+            size_t most = NEED - 1;
+            for (int k = 0; k < K; k++) if (!placed[k] && !(tried[k] & 1)) {
+                size_t n = targets(k).size();
+                if (n > most) { most = n; next = k; }
+            }
+            if (next >= 0) {
+                if (settle(next)) { placed[next] = 1; order.push_back(next); std::fill(tried.begin(), tried.end(), 0); }
+                else tried[next] |= 1;
+                continue;
+            }
+            // Nothing connects any more. Search harder for one stray shot against its nearest placed neighbours.
+            for (int k = 0; k < K; k++) if (!placed[k] && !(tried[k] & 2)) { next = k; break; }
+            if (next < 0 || stop) break;
+            tried[next] |= 2;
+            std::vector<std::pair<double, int>> near;
+            for (int o : order) near.push_back({std::hypot(frames[heads[o]].hintX - frames[heads[next]].hintX, frames[heads[o]].hintY - frames[heads[next]].hintY), o});
+            std::sort(near.begin(), near.end());
+            const int n = std::min(3, (int)near.size());
+            std::vector<Link> extra(n);
+            parallel(n, 3, [&](int i) {
+                const int o = near[i].second;
+                extra[i] = {o, next, link(frames[heads[o]], spots[o], frames[heads[next]], spots[next], true)};
+            });
+            bool any = false;
+            for (auto& l : extra) if (l.m.size() >= NEED) { links.push_back(std::move(l)); any = true; }
+            if (any) tried[next] &= ~1;
         }
+        // Spread the leftover error evenly instead of letting it pile up along the chain.
+        for (int it = 0; it < 12; it++) for (int k : order) if (k != root) settle(k);
+
+        // Canvas: everything the placed shots saw, dropping the farthest ones if it gets too large.
+        double x0, y0, x1, y1;
+        for (;;) {
+            x0 = y0 = 1e9; x1 = y1 = -1e9;
+            for (int k : order) for (int c = 0; c < 4; c++) {
+                double x, y;
+                apply(G[k], c & 1 ? qw : 0, c & 2 ? qh : 0, x, y);
+                x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+            }
+            if ((x1 - x0) * (y1 - y0) <= 6.0 * qw * qh || order.size() < 2) break;
+            int worst = 1; double far = -1;
+            for (int i = 1; i < (int)order.size(); i++) {
+                double x, y;
+                apply(G[order[i]], qw / 2.0, qh / 2.0, x, y);
+                const double d = std::hypot((x - qw / 2.0) / qw, (y - qh / 2.0) / qh);
+                if (d > far) { far = d; worst = i; }
+            }
+            order.erase(order.begin() + worst);
+        }
+        // Whole numbers of half pixels, so the reference lines up exactly.
+        const int left = (int)std::floor(2 * x0), up = (int)std::floor(2 * y0);
+        CW = ((int)std::ceil(2 * x1) - left) & ~1; CH = ((int)std::ceil(2 * y1) - up) & ~1;
+        cw = (CW + CELL - 1) / CELL + 1; ch = (CH + CELL - 1) / CELL + 1;
+        const Mat S = {2, 0, 0.5, 0, 2, 0.5, 0, 0, 1}, Si = {0.5, 0, -0.25, 0, 0.5, -0.25, 0, 0, 1};
+        for (int k : order)
+            frames[heads[k]].H = mul(k == root ? Mat{1, 0, 0, 0, 1, 0, 0, 0, 1} : mul(mul(S, inverse(G[k])), Si),
+                                     {1, 0, (double)left, 0, 1, (double)up, 0, 0, 1});
+        return order;
+    }
+
+    // Works out which part of the canvas a frame covers and gives it an empty correction grid.
+    void window(Frame& f) const {
+        const Mat G = inverse(f.H);
+        double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+        for (int c = 0; c < 4; c++) {
+            double x, y;
+            apply(G, c & 1 ? hw : 0, c & 2 ? hh : 0, x, y);
+            x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+        }
+        const int m = 24;
+        f.ox = std::clamp((int)x0 - m, 0, CW - 2) / NODE * NODE;
+        f.oy = std::clamp((int)y0 - m, 0, CH - 2) / NODE * NODE;
+        f.bw = std::clamp((int)x1 + m, f.ox + 2, CW) - f.ox;
+        f.bh = std::clamp((int)y1 + m, f.oy + 2, CH) - f.oy;
+        f.flow.w = f.bw / NODE + 2; f.flow.h = f.bh / NODE + 2;
+        const size_t n = (size_t)f.flow.w * f.flow.h;
+        f.flow.x.assign(n, 0); f.flow.y.assign(n, 0); f.flow.ok.assign(n, 0);
+    }
+
+    // ---- Precise placement against the mosaic ----
+
+    bool align(Frame& f, const Img& con) const {
+        Flow& w = f.flow;
+        const int n = w.w * w.h;
+        Img under(f.bw, f.bh);
+        for (int y = 0; y < f.bh; y++)
+            std::copy_n(&mosaic.d[(size_t)(y + f.oy) * CW + f.ox], f.bw, &under.d[(size_t)y * f.bw]);
+        const Pyramid R = pyramid(std::move(under));
+        auto known = [&](int x, int y) { return x >= 0 && y >= 0 && x < CW && y < CH && filled[(size_t)y * CW + x]; };
+        // Both the frame and the mosaic must have picture around this grid point.
+        auto usable = [&](int x, int y, int m) {
+            const int X = x * NODE + f.ox, Y = y * NODE + f.oy;
+            return inside(f, (float)X, (float)Y, (float)m) && known(X - m, Y - m) && known(X + m, Y - m) &&
+                   known(X - m, Y + m) && known(X + m, Y + m);
+        };
+        Pyramid P = pyramid(warp(con, f));
+        parallel(w.h, 16, [&](int y) {
+            for (int x = 0; x < w.w; x++) {
+                const int k = y * w.w + x, cx = x * NODE / 4, cy = y * NODE / 4;
+                if (!usable(x, y, 24)) continue;
+                float best = 0.3f; int bx = 0, by = 0; bool any = false;
+                for (int j = -5; j <= 5; j++) for (int i = -5; i <= 5; i++) {
+                    float s = ncc(R.l[2], P.l[2], cx, cy, i, j, 5) - 0.01f * std::hypot((float)i, (float)j);
+                    if (s > best) { best = s; bx = i; by = j; any = true; }
+                }
+                if (any) { w.x[k] = bx * 4.f; w.y[k] = by * 4.f; w.ok[k] = 1; }
+            }
+        });
         clean(w, 8);
         const int radius[2] = {8, 11};
         for (int level = 1; level >= 0; level--) {
             const float s = level ? 2.f : 1.f;
-            for (int y = 0; y < w.h; y++) for (int x = 0; x < w.w; x++) {
-                int k = y * w.w + x;
-                w.ok[k] = 0;
-                if (!nodeInside(x, y, 12)) continue;
-                float dx = w.x[k] / s, dy = w.y[k] / s;
-                float c = refine(R.l[level], P.l[level], x * NODE / s, y * NODE / s, radius[1 - level], dx, dy, 4);
-                if (c > 0.35f) { w.x[k] = dx * s; w.y[k] = dy * s; w.ok[k] = c; }
-            }
+            const Flow start = w;       // Bounds are judged from fixed positions, so threads do not affect each other.
+            std::vector<char> ok(n);
+            for (int y = 0; y < w.h; y++) for (int x = 0; x < w.w; x++) ok[y * w.w + x] = usable(x, y, 12);
+            parallel(w.h, 16, [&](int y) {
+                for (int x = 0; x < w.w; x++) {
+                    const int k = y * w.w + x;
+                    w.ok[k] = 0;
+                    if (!ok[k]) continue;
+                    float dx = start.x[k] / s, dy = start.y[k] / s;
+                    float c = refine(R.l[level], P.l[level], x * NODE / s, y * NODE / s, radius[1 - level], dx, dy, 4);
+                    if (c > 0.35f) { w.x[k] = dx * s; w.y[k] = dy * s; w.ok[k] = c; }
+                }
+            });
             clean(w, level ? 4 : 2);
         }
         // Once more from the warped position, which removes the error left by relief inside each patch.
-        Img again = warp(con, f, hw, hh);
+        const Img again = warp(con, f);
         Flow extra = w;
-        int good = 0, seen = 0;
-        for (int y = 0; y < w.h; y++) for (int x = 0; x < w.w; x++) {
-            int k = y * w.w + x;
-            extra.x[k] = extra.y[k] = extra.ok[k] = 0;
-            if (!nodeInside(x, y, 10)) continue;
-            seen++;
-            float dx = 0, dy = 0, c = refine(R.l[0], again, (float)x * NODE, (float)y * NODE, 9, dx, dy, 2);
-            if (c > 0.4f) { extra.x[k] = dx; extra.y[k] = dy; extra.ok[k] = c; good++; }
-        }
+        std::atomic<int> good{0}, seen{0};
+        parallel(w.h, 16, [&](int y) {
+            for (int x = 0; x < w.w; x++) {
+                const int k = y * w.w + x;
+                extra.x[k] = extra.y[k] = extra.ok[k] = 0;
+                if (!usable(x, y, 10)) continue;
+                seen++;
+                float dx = 0, dy = 0, c = refine(R.l[0], again, (float)x * NODE, (float)y * NODE, 9, dx, dy, 2);
+                if (c > 0.4f) { extra.x[k] = dx; extra.y[k] = dy; extra.ok[k] = c; good++; }
+            }
+        });
         clean(extra, 1);
         for (int k = 0; k < n; k++) { w.x[k] += extra.x[k]; w.y[k] += extra.y[k]; w.ok[k] = extra.ok[k]; }
-        return seen > n * 0.12 && good > seen * 0.35;
+        return seen > n * 0.06 && good > seen * 0.35;
     }
 
-    // Average level of each color in every cell, seen from the reference.
-    void cellColors(const Frame& f, bool identity, std::vector<float> out[3]) const {
-        for (int c = 0; c < 3; c++) out[c].assign(cw * ch, 0);
-        const Dng& r = *f.raw;
-        for (int cy = 0; cy < ch; cy++) for (int cx = 0; cx < cw; cx++) {
-            double sum[3] = {0, 0, 0}, cnt[3] = {0, 0, 0};
-            for (int j = 0; j < CELL; j += 3) for (int i = 0; i < CELL; i += 3) {
-                float x = cx * CELL + i - CELL / 2.f, y = cy * CELL + j - CELL / 2.f, u = x, v = y;
-                if (x < 0 || y < 0 || x >= hw || y >= hh) continue;
-                if (!identity) f.toFrame(x, y, u, v);
-                int a = (int)std::lround(u), b = (int)std::lround(v);
-                if (a < 0 || b < 0 || a >= hw || b >= hh) continue;
-                for (int q = 0; q < 4; q++) {
-                    int c = r.cfa[q];
-                    sum[c] += r.at(2 * a + (q & 1), 2 * b + (q >> 1)); cnt[c]++;
-                }
+    // Adds a placed frame to the mosaic where nothing is there yet, and keeps its picture for judging.
+    void lay(const Frame& f, const Img& con) {
+        const Img a = warp(con, f);
+        View& v = views[f.position];
+        v.x0 = f.ox; v.y0 = f.oy; v.w = f.bw; v.h = f.bh;
+        v.d.assign((size_t)v.w * v.h, NONE);
+        parallel(v.h, 16, [&](int y) {
+            for (int x = 0; x < v.w; x++) {
+                if (!inside(f, (float)(x + v.x0), (float)(y + v.y0), 2)) continue;
+                const float p = a.at(x, y);
+                v.d[(size_t)y * v.w + x] = (int16_t)std::lround(p * 4096);
+                const size_t q = (size_t)(y + v.y0) * CW + x + v.x0;
+                if (!filled[q]) { filled[q] = 1; mosaic.d[q] = p; }
             }
-            for (int c = 0; c < 3; c++) if (cnt[c] > 20) out[c][cy * cw + cx] = (float)std::max(sum[c] / cnt[c], 0.5);
-        }
+        });
+    }
+
+    // ---- Lighting ----
+
+    // Average level of each color in every canvas cell.
+    void cellColors(const Frame& f, std::vector<float> out[3]) const {
+        for (int c = 0; c < 3; c++) out[c].assign((size_t)cw * ch, 0);
+        const Dng& r = *f.raw;
+        for (int cy = f.oy / CELL; cy < ch && cy * CELL <= f.oy + f.bh + CELL; cy++)
+            for (int cx = f.ox / CELL; cx < cw && cx * CELL <= f.ox + f.bw + CELL; cx++) {
+                double sum[3] = {0, 0, 0}, cnt[3] = {0, 0, 0};
+                for (int j = 0; j < CELL; j += 3) for (int i = 0; i < CELL; i += 3) {
+                    float x = cx * CELL + i - CELL / 2.f, y = cy * CELL + j - CELL / 2.f, u, v;
+                    if (x < 0 || y < 0 || x >= CW || y >= CH) continue;
+                    f.toFrame(x, y, u, v);
+                    int a = (int)std::lround(u), b = (int)std::lround(v);
+                    if (a < 0 || b < 0 || a >= hw || b >= hh) continue;
+                    for (int q = 0; q < 4; q++) {
+                        int c = r.cfa[q];
+                        sum[c] += r.at(2 * a + (q & 1), 2 * b + (q >> 1)); cnt[c]++;
+                    }
+                }
+                for (int c = 0; c < 3; c++) if (cnt[c] > 20) out[c][(size_t)cy * cw + cx] = (float)std::max(sum[c] / cnt[c], 0.5);
+            }
     }
 
     // Smooths a per-cell map, ignoring cells marked 0, and fills those from their neighbours.
     std::vector<float> smooth(const std::vector<float>& a, float sigma) const {
         std::vector<float> o(a.size(), 1);
         for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
-            for (float s = sigma; s < 64; s *= 2) {
+            for (float s = sigma; s < 10; s *= 2) {
                 int r = (int)std::ceil(2.5f * s);
                 double sum = 0, wt = 0;
                 for (int j = std::max(0, y - r); j <= std::min(ch - 1, y + r); j++)
-                    for (int i = std::max(0, x - r); i <= std::min(cw - 1, x + r); i++) if (a[j * cw + i] > 0) {
+                    for (int i = std::max(0, x - r); i <= std::min(cw - 1, x + r); i++) if (a[(size_t)j * cw + i] > 0) {
                         double k = std::exp(-((i - x) * (i - x) + (j - y) * (j - y)) / (2.0 * s * s));
-                        sum += k * a[j * cw + i]; wt += k;
+                        sum += k * a[(size_t)j * cw + i]; wt += k;
                     }
-                if (wt > 0.3) { o[y * cw + x] = (float)(sum / wt); break; }
+                if (wt > 0.3) { o[(size_t)y * cw + x] = (float)(sum / wt); break; }
             }
         }
         return o;
@@ -567,133 +780,195 @@ struct Merger::Impl {
 
     // The flash lights the middle more than the edges, in the same way in every shot, while the surface moves
     // underneath. That lets the light pattern be separated from the surface's own color.
-    void flatten() {
-        std::vector<const Frame*> views;
-        for (auto& f : frames) if (f.used && f.sharpest) views.push_back(&f);
-        const int T = 14, K = (int)views.size();
+    void light() {
+        std::vector<int> used;
+        for (int i = 0; i < (int)frames.size(); i++) if (frames[i].used) used.push_back(i);
+        std::vector<std::array<std::vector<float>, 3>> cells(frames.size());
+        parallel((int)used.size(), 16, [&](int i) { cellColors(frames[used[i]], cells[used[i]].data()); });
+        depth.assign((size_t)cw * ch, 0);
+        for (int i : used) for (size_t q = 0; q < depth.size(); q++) if (cells[i][1][q] > 0) depth[q]++;
+
+        std::vector<int> heads;
+        int home = 0;
+        for (int i : used) if (frames[i].sharpest) { if (i == ref) home = (int)heads.size(); heads.push_back(i); }
+        const int T = 14, K = (int)heads.size(), N = T + K;
         auto terms = [&](double x, double y, double* t) {
             x = 2 * x / hw - 1; y = 2 * y / hh - 1;
             int n = 0;
             for (int d = 1; d <= 4; d++) for (int i = 0; i <= d; i++) t[n++] = std::pow(x, d - i) * std::pow(y, i);
         };
-        struct Obs { int view, cell; double t[14]; double v[3]; };
+        struct Obs { int view, cell; float weight; double t[14]; double v[3]; };
         std::vector<Obs> obs;
         for (int k = 0; k < K; k++) {
-            std::vector<float> c[3];
-            cellColors(*views[k], views[k] == &frames[ref], c);
+            const Frame& f = frames[heads[k]];
+            const auto& c = cells[heads[k]];
             for (int y = 0; y < ch; y++) for (int x = 0; x < cw; x++) {
-                int q = y * cw + x;
+                size_t q = (size_t)y * cw + x;
                 if (c[0][q] <= 0 || c[1][q] <= 0 || c[2][q] <= 0) continue;
                 Obs o;
-                o.view = k; o.cell = q;
-                float u = std::min(x * CELL, hw - 1), v = std::min(y * CELL, hh - 1);
-                if (views[k] != &frames[ref]) views[k]->toFrame(u, v, u, v);
+                float u, v;
+                f.toFrame(std::min(x * CELL, CW - 1), std::min(y * CELL, CH - 1), u, v);
+                u = std::clamp(u, 0.f, hw - 1.f); v = std::clamp(v, 0.f, hh - 1.f);
+                o.view = k; o.cell = (int)q;
+                o.weight = 0.02f + std::min({u, v, hw - 1 - u, hh - 1 - v}) / hh;
                 terms(u, v, o.t);
                 for (int i = 0; i < 3; i++) o.v[i] = std::log(c[i][q]);
                 obs.push_back(o);
             }
         }
+        std::vector<double> normal((size_t)N * N, 0);
+        for (auto& o : obs) {
+            const int g = T + o.view;
+            for (int i = 0; i < T; i++) {
+                for (int j = 0; j < T; j++) normal[i * N + j] += o.t[i] * o.t[j];
+                normal[i * N + g] += o.t[i];
+                normal[g * N + i] += o.t[i];
+            }
+            normal[g * N + g] += 1;
+        }
+        for (int i = 0; i < N; i++) normal[i * N + i] += i < T ? 1e-3 * obs.size() : 1e-6;
+        std::array<std::vector<float>, 3> target;
         for (int c = 0; c < 3; c++) {
-            const int N = T + K;
-            std::vector<double> albedo(cw * ch, 0), x(N, 0);
-            for (int it = 0; it < 40; it++) {
-                std::vector<double> a(N * N, 0), b(N, 0);
+            std::vector<double> albedo((size_t)cw * ch, 0), x(N, 0);
+            auto even = [&](const Obs& o) {
+                double y = o.v[c] - x[T + o.view];
+                for (int i = 0; i < T; i++) y -= x[i] * o.t[i];
+                return y;
+            };
+            for (int it = 0; it < 60; it++) {
+                std::vector<double> a = normal, b(N, 0);
                 for (auto& o : obs) {
                     double y = o.v[c] - albedo[o.cell];
-                    for (int i = 0; i < T; i++) {
-                        for (int j = 0; j < T; j++) a[i * N + j] += o.t[i] * o.t[j];
-                        a[i * N + T + o.view] += o.t[i];
-                        a[(T + o.view) * N + i] += o.t[i];
-                        b[i] += o.t[i] * y;
-                    }
-                    a[(T + o.view) * N + T + o.view] += 1;
+                    for (int i = 0; i < T; i++) b[i] += o.t[i] * y;
                     b[T + o.view] += y;
                 }
-                for (int i = 0; i < N; i++) a[i * N + i] += i < T ? 1e-3 * obs.size() : 1e-6;
                 if (!solve(a, b, N)) break;
                 x = b;
                 // The small pull towards zero settles what the shots cannot: with one view, assume an even surface.
-                std::vector<double> s(cw * ch, 0), n(cw * ch, 0.3);
-                for (auto& o : obs) {
-                    double y = o.v[c] - x[T + o.view];
-                    for (int i = 0; i < T; i++) y -= x[i] * o.t[i];
-                    s[o.cell] += y; n[o.cell]++;
-                }
-                for (int i = 0; i < cw * ch; i++) albedo[i] = s[i] / n[i];
+                std::vector<double> s(albedo.size(), 0), n(albedo.size(), 0.3);
+                for (auto& o : obs) { s[o.cell] += even(o); n[o.cell]++; }
+                for (size_t i = 0; i < s.size(); i++) albedo[i] = s[i] / n[i];
             }
-            flat[c].assign(cw * ch, 1);
-            for (int cy = 0; cy < ch; cy++) for (int cx = 0; cx < cw; cx++) {
-                double t[14], y = 0;
-                terms(cx * CELL, cy * CELL, t);
-                for (int i = 0; i < T; i++) y += x[i] * t[i];
-                flat[c][cy * cw + cx] = (float)std::exp(std::clamp(-y, -2.0, 2.0));
-            }
+            std::vector<double> s(albedo.size(), 0), n(albedo.size(), 0);
+            for (auto& o : obs) { s[o.cell] += o.weight * even(o); n[o.cell] += o.weight; }
+            target[c].assign(albedo.size(), 0);
+            for (size_t i = 0; i < s.size(); i++) if (n[i] > 0) target[c][i] = (float)std::exp(s[i] / n[i] + x[T + home]);
         }
+        parallel((int)used.size(), 16, [&](int i) {
+            for (int c = 0; c < 3; c++) {
+                auto& v = cells[used[i]][c];
+                for (size_t q = 0; q < v.size(); q++) v[q] = v[q] > 0 && target[c][q] > 0 ? target[c][q] / v[q] : 0;
+                frames[used[i]].gain[c] = smooth(v, 1.2f);
+            }
+        });
+        for (float& d : depth) d = std::max(d, 1.f);
+        depth = smooth(depth, 2);
     }
 
     // Compares every position with the typical (median) view, so glare and misaligned spots lose their vote.
-    void judge(std::map<int, std::vector<int16_t>>& views, const Img& refContrast) {
-        std::vector<std::pair<int, std::vector<int16_t>*>> v;
-        for (auto& [p, d] : views) v.push_back({p, &d});
-        const size_t n = (size_t)hw * hh;
-        std::vector<int16_t> mid(n);
-        for (auto& [p, d] : v) trust[p].assign(n, 0);
-        constexpr int16_t NONE = INT16_MIN;
-        parallel(hh, 64, [&](int y) {
+    void judge() {
+        std::vector<View*> v;
+        for (auto& [p, x] : views) v.push_back(&x);
+        const size_t n = (size_t)CW * CH;
+        Img& m = mosaic;
+        parallel(CH, 64, [&](int y) {
             std::vector<int16_t> s;
-            for (int x = 0; x < hw; x++) {
-                size_t i = (size_t)y * hw + x;
+            for (int x = 0; x < CW; x++) {
                 s.clear();
-                for (auto& [p, d] : v) if ((*d)[i] != NONE) s.push_back((*d)[i]);
-                if (s.size() < 3) { mid[i] = (int16_t)(refContrast.d[i] * 4096); continue; }
+                for (View* q : v) {
+                    const int a = x - q->x0, b = y - q->y0;
+                    if (a < 0 || b < 0 || a >= q->w || b >= q->h) continue;
+                    const int16_t p = q->d[(size_t)b * q->w + a];
+                    if (p != NONE) s.push_back(p);
+                }
+                if (s.size() < 3) continue;
                 std::nth_element(s.begin(), s.begin() + s.size() / 2, s.end());
-                mid[i] = s[s.size() / 2];
+                m.at(x, y) = s[s.size() / 2] / 4096.f;
             }
         });
-        Img m(hw, hh), sq(hw, hh);
-        for (size_t i = 0; i < n; i++) { m.d[i] = mid[i] / 4096.f; }
-        Img lowM = box(m, 2);
-        for (size_t i = 0; i < n; i++) { float e = m.d[i] - lowM.d[i]; sq.d[i] = e * e; }
-        Img energyM = box(sq, 12);
+        Img energy = box(m, 2);
+        for (size_t i = 0; i < n; i++) { float e = m.d[i] - energy.d[i]; energy.d[i] = e * e; }
+        energy = box(energy, 12);
         parallel((int)v.size(), 4, [&](int k) {
-            auto& d = *v[k].second;
-            auto& t = trust[v[k].first];
-            Img a(hw, hh);
-            for (size_t i = 0; i < n; i++) a.d[i] = d[i] == NONE ? m.d[i] : d[i] / 4096.f;
-            Img low = box(a, 2), e(hw, hh), diff(hw, hh);
-            for (size_t i = 0; i < n; i++) {
-                float q = a.d[i] - low.d[i];
-                e.d[i] = q * q;
-                diff.d[i] = a.d[i] - m.d[i];
+            View& q = *v[k];
+            const size_t c = (size_t)q.w * q.h;
+            Img a(q.w, q.h), diff(q.w, q.h);
+            for (int y = 0; y < q.h; y++) for (int x = 0; x < q.w; x++) {
+                const size_t i = (size_t)y * q.w + x;
+                const float mid = m.at(x + q.x0, y + q.y0);
+                a.d[i] = q.d[i] == NONE ? mid : q.d[i] / 4096.f;
+                diff.d[i] = a.d[i] - mid;
             }
+            Img e = box(a, 2);
+            for (size_t i = 0; i < c; i++) { float t = a.d[i] - e.d[i]; e.d[i] = t * t; }
             e = box(e, 12);
             diff = box(diff, 1);
-            for (size_t i = 0; i < n; i++) {
-                if (d[i] == NONE) continue;
-                float tol = 0.02f + 1.5f * std::sqrt(energyM.d[i]);
-                float r = diff.d[i] / tol;
+            q.trust.assign(c, 0);
+            for (int y = 0; y < q.h; y++) for (int x = 0; x < q.w; x++) {
+                const size_t i = (size_t)y * q.w + x;
+                if (q.d[i] == NONE) continue;
+                const float em = energy.at(x + q.x0, y + q.y0);
+                const float r = diff.d[i] / (0.02f + 1.5f * std::sqrt(em));
                 // Out of focus parts would only blur the result.
-                float focus = std::clamp(e.d[i] / (energyM.d[i] + 1e-7f), 0.f, 1.f);
-                t[i] = (uint8_t)std::lround(255 * std::exp(-r * r) * focus);
+                const float focus = std::clamp(e.d[i] / (em + 1e-7f), 0.f, 1.f);
+                q.trust[i] = (uint8_t)std::lround(255 * std::exp(-r * r) * focus);
             }
+            std::vector<int16_t>().swap(q.d);
         });
+    }
+
+    // ---- Color ----
+
+    // What a white surface lit by the phone's torch (about 5000 K) looks like to this sensor.
+    static bool torchWhite(const Dng& r, double* o) {
+        if (!r.hasMatrix) return false;
+        const double xyz[3] = {0.9642, 1, 0.8251};
+        double t[3] = {0, 0, 0};
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) t[i] += r.matrix[i * 3 + j] * xyz[j];
+        for (int i = 0; i < 3; i++) { o[i] = 0; for (int j = 0; j < 3; j++) o[i] += r.calibration[i * 3 + j] * t[j]; }
+        if (o[0] <= 0.05 || o[1] <= 0.05 || o[2] <= 0.05) return false;
+        const double g = o[1];
+        for (int i = 0; i < 3; i++) o[i] /= g;
+        return true;
     }
 
     void prepareColor() {
         const Dng& r = *frames[ref].raw;
+        const Frame& f = frames[ref];
+        std::vector<std::array<float, 3>> samples;
+        double mean[3] = {0, 0, 0};
+        for (int y = 8; y < hh - 8; y += 7) for (int x = 8; x < hw - 8; x += 7) {
+            std::array<float, 3> c = {0, 0, 0};
+            float n[3] = {0, 0, 0};
+            for (int q = 0; q < 4; q++) { c[r.cfa[q]] += r.at(2 * x + (q & 1), 2 * y + (q >> 1)); n[r.cfa[q]]++; }
+            // The reference is only shifted on the canvas.
+            for (int k = 0; k < 3; k++) { c[k] *= cell(f.gain[k], (float)(x - f.H[2]), (float)(y - f.H[5])) / n[k]; mean[k] += c[k]; }
+            samples.push_back(c);
+        }
+        double white[3], torch[3];
+        for (int i = 0; i < 3; i++) white[i] = r.neutral[i] / r.neutral[1];
+        // With white balance off, Android writes 1, 1, 1, which no real light gives.
+        const bool missing = std::fabs(white[0] - 1) < 0.03 && std::fabs(white[2] - 1) < 0.03;
+        const bool haveTorch = torchWhite(r, torch);
+        auto off = [](double a, double b) { return a > b * 1.6 || b > a * 1.6; };
+        if (haveTorch && (missing || off(white[0], torch[0]) || off(white[2], torch[2]))) {
+            std::copy_n(torch, 3, white);
+            stats.whiteFromFlash = true;
+        } else if (missing && mean[0] > 0 && mean[1] > 0 && mean[2] > 0) {
+            // Last resort: assume the surface is gray on average.
+            for (int i = 0; i < 3; i++) white[i] = mean[i] / mean[1];
+            stats.whiteFromFlash = true;
+        }
         const double xyzToRgb[9] = {3.1338561, -1.6168667, -0.4906146, -0.9787684, 1.9161415, 0.0334540, 0.0719453, -0.2289914, 1.4052427};
         for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) {
             double s = i == j;
             if (r.hasForward) { s = 0; for (int k = 0; k < 3; k++) s += xyzToRgb[i * 3 + k] * r.forward[k * 3 + j]; }
-            color[i * 3 + j] = s / r.neutral[j];
+            color[i * 3 + j] = s / white[j];
         }
         // Brightness: put the lightest parts just below white.
         std::vector<float> g;
-        for (int y = 8; y < hh - 8; y += 7) for (int x = 8; x < hw - 8; x += 7) {
-            float c[3] = {0, 0, 0}, n[3] = {0, 0, 0};
-            for (int q = 0; q < 4; q++) { c[r.cfa[q]] += r.at(2 * x + (q & 1), 2 * y + (q >> 1)); n[r.cfa[q]]++; }
+        for (auto& c : samples) {
             float best = 0;
-            for (int k = 0; k < 3; k++) c[k] *= cell(flat[k], (float)x, (float)y) / n[k];
             for (int k = 0; k < 3; k++) best = std::max(best, (float)(color[k * 3] * c[0] + color[k * 3 + 1] * c[1] + color[k * 3 + 2] * c[2]));
             g.push_back(best);
         }
@@ -705,60 +980,79 @@ struct Merger::Impl {
         for (int i = 0; i <= 4096; i++) curve[i] = toSrgb(i / 4096.f);
     }
 
+    // ---- Drawing. Output pixels are canvas full pixels times the scale. ----
+
+    static constexpr int STEP = 8;
+
+    // Where a block of output pixels lands in one frame, sampled every STEP pixels.
+    struct Lattice {
+        int w, h;
+        std::vector<float> u, v, g[3];
+        float minU, maxU, minV, maxV;
+    };
+
+    void lattice(const Frame& f, int x0, int y0, int bw, int bh, Lattice& l) const {
+        const float inv = (float)(1 / stats.scale);
+        l.w = (bw + STEP - 1) / STEP + 1; l.h = (bh + STEP - 1) / STEP + 1;
+        l.u.resize((size_t)l.w * l.h); l.v.resize(l.u.size());
+        for (auto& q : l.g) q.resize(l.u.size());
+        l.minU = l.minV = 1e9; l.maxU = l.maxV = -1e9;
+        for (int j = 0; j < l.h; j++) for (int i = 0; i < l.w; i++) {
+            const float hx = (((x0 + i * STEP + 0.5f) * inv - 0.5f) - 0.5f) / 2, hy = (((y0 + j * STEP + 0.5f) * inv - 0.5f) - 0.5f) / 2;
+            float u, v;
+            f.toFrame(hx, hy, u, v);
+            const int q = j * l.w + i;
+            l.u[q] = 2 * u + 0.5f; l.v[q] = 2 * v + 0.5f;
+            l.minU = std::min(l.minU, l.u[q]); l.maxU = std::max(l.maxU, l.u[q]);
+            l.minV = std::min(l.minV, l.v[q]); l.maxV = std::max(l.maxV, l.v[q]);
+            for (int c = 0; c < 3; c++) l.g[c][q] = cell(f.gain[c], hx, hy);
+        }
+    }
+
+    bool touches(const Frame& f, int x0, int y0, int bw, int bh) const {
+        const float s = (float)(0.5 / stats.scale);
+        return f.covers(x0 * s - 1, y0 * s - 1, (x0 + bw) * s + 1, (y0 + bh) * s + 1);
+    }
+
     // Fills one block of linear camera colors by collecting nearby RAW pixels from every shot.
     void block(int x0, int y0, int bw, int bh, float* rgb, int stride) const {
         const float inv = (float)(1 / stats.scale);
         static thread_local std::vector<float> num, den;
+        static thread_local Lattice l;
         num.assign((size_t)bw * bh * 3, 0);
         den.assign((size_t)bw * bh * 3, 0);
         // With few shots each one has to cover more area to avoid holes.
-        const float sigma = stats.framesUsed >= 24 ? 0.38f : stats.framesUsed >= 12 ? 0.5f : 0.7f;
+        const float count = cell(depth, (x0 + bw / 2) * inv / 2, (y0 + bh / 2) * inv / 2);
+        const float sigma = std::clamp(0.7f - 0.32f * (count - 6) / 18, 0.38f, 0.7f);
         const float k = -1 / (2 * sigma * sigma);
-        constexpr int STEP = 8;
-        const int lw = (bw + STEP - 1) / STEP + 1, lh = (bh + STEP - 1) / STEP + 1;
-        std::vector<float> mu(lw * lh), mv(lw * lh), g[3];
-        for (auto& q : g) q.resize(lw * lh);
 
-        for (size_t fi = 0; fi < frames.size(); fi++) {
-            const Frame& f = frames[fi];
-            if (!f.used) continue;
+        for (const Frame& f : frames) {
+            if (!touches(f, x0, y0, bw, bh)) continue;
+            lattice(f, x0, y0, bw, bh, l);
+            if (l.maxU < 2 || l.maxV < 2 || l.minU > w - 3 || l.minV > h - 3) continue;
             const Dng& r = *f.raw;
-            const bool isRef = (int)fi == ref;
-            float minU = 1e9, maxU = -1e9, minV = 1e9, maxV = -1e9;
-            for (int j = 0; j < lh; j++) for (int i = 0; i < lw; i++) {
-                // Output pixel to reference full pixel to half pixel.
-                float hx = (((x0 + i * STEP + 0.5f) * inv - 0.5f) - 0.5f) / 2, hy = (((y0 + j * STEP + 0.5f) * inv - 0.5f) - 0.5f) / 2;
-                float u = hx, v = hy;
-                if (!isRef) f.toFrame(hx, hy, u, v);
-                int q = j * lw + i;
-                mu[q] = 2 * u + 0.5f; mv[q] = 2 * v + 0.5f;
-                minU = std::min(minU, mu[q]); maxU = std::max(maxU, mu[q]);
-                minV = std::min(minV, mv[q]); maxV = std::max(maxV, mv[q]);
-                for (int c = 0; c < 3; c++) g[c][q] = isRef ? 1 : cell(f.gain[c], hx, hy);
-            }
-            if (maxU < 2 || maxV < 2 || minU > w - 3 || minV > h - 3) continue;
-            const auto& t = trust.at(f.position);
+            const View& t = views.at(f.position);
             const float clip = r.white * 0.98f;
             for (int y = 0; y < bh; y++) {
                 const int lj = y / STEP;
                 const float fv = (y % STEP) / (float)STEP;
-                const int ty = std::clamp((int)((y0 + y) * inv / 2), 0, hh - 1);
+                const int ty = std::clamp((int)((y0 + y) * inv / 2) - t.y0, 0, t.h - 1);
                 for (int x = 0; x < bw; x++) {
-                    const int q = lj * lw + x / STEP;
+                    const int q = lj * l.w + x / STEP;
                     const float fu = (x % STEP) / (float)STEP;
                     const float a = (1 - fu) * (1 - fv), b = fu * (1 - fv), c = (1 - fu) * fv, d = fu * fv;
-                    auto mix = [&](const std::vector<float>& m) { return a * m[q] + b * m[q + 1] + c * m[q + lw] + d * m[q + lw + 1]; };
-                    const float u = mix(mu), v = mix(mv);
+                    auto mix = [&](const std::vector<float>& m) { return a * m[q] + b * m[q + 1] + c * m[q + l.w] + d * m[q + l.w + 1]; };
+                    const float u = mix(l.u), v = mix(l.v);
                     const int px = (int)std::floor(u + 0.5f), py = (int)std::floor(v + 0.5f);
                     if (px < 1 || py < 1 || px >= w - 1 || py >= h - 1) continue;
-                    const int tx = std::clamp((int)((x0 + x) * inv / 2), 0, hw - 1);
-                    float weight = t[(size_t)ty * hw + tx] / 255.f;
+                    const int tx = std::clamp((int)((x0 + x) * inv / 2) - t.x0, 0, t.w - 1);
+                    float weight = t.trust[(size_t)ty * t.w + tx] / 255.f;
+                    // One frame of each position always counts a little, so nothing is left empty.
+                    if (f.sharpest) weight += 2e-3f;
+                    else if (weight < 0.004f) continue;
                     // Fade shots out towards their edges so no seams show.
-                    const float edge = std::min({px, py, w - 1 - px, h - 1 - py}) / 100.f;
-                    if (!isRef && edge < 1) weight *= edge;
-                    weight += isRef ? 1e-2f : 0.f;
-                    if (weight < 0.004f) continue;
-                    const float gains[3] = {mix(g[0]), mix(g[1]), mix(g[2])};
+                    weight *= std::min(1.f, std::min({px, py, w - 1 - px, h - 1 - py}) / 100.f);
+                    const float gains[3] = {mix(l.g[0]), mix(l.g[1]), mix(l.g[2])};
                     float wx[3], wy[3];
                     for (int i = -1; i <= 1; i++) {
                         float ex = px + i - u, ey = py + i - v;
@@ -783,9 +1077,8 @@ struct Merger::Impl {
         }
     }
 
-    // Full color at one pixel of the reference shot (Malvar's method), a fair stand-in for a normal photo.
-    void demosaic(int x, int y, float* o) const {
-        const Dng& r = *frames[ref].raw;
+    // Full color at one pixel of one shot (Malvar's method), a fair stand-in for a normal photo.
+    void demosaic(const Dng& r, int x, int y, float* o) const {
         auto p = [&](int i, int j) {
             int X = x + i, Y = y + j;
             if (X < 0) X = -X; if (Y < 0) Y = -Y;
@@ -806,34 +1099,50 @@ struct Merger::Impl {
         }
     }
 
-    void singleRows(int y0, int rows, int width, float* rgb) const {
-        const float inv = (float)(1 / stats.scale);
+    // Fills one block from whichever single frame sees it best.
+    void singleBlock(int x0, int blockY, int bw, int bh, float* rgb, int stride, int skip) const {
+        const int y0 = blockY + skip;
+        for (int y = 0; y < bh; y++) std::fill_n(&rgb[(size_t)y * stride * 3], (size_t)bw * 3, 0.f);
+        const float s = (float)(0.5 / stats.scale);
+        const Frame* f = nullptr;
+        float best = -1e9;
+        for (auto& q : frames) {
+            if (!q.sharpest || !touches(q, x0, blockY, bw, 128)) continue;
+            float u, v;
+            q.toFrame((x0 + bw / 2) * s, (blockY + 64) * s, u, v);
+            const float e = std::min({u, v, hw - u, hh - v});
+            if (e > best) { best = e; f = &q; }
+        }
+        if (!f) return;
+        Lattice l;
+        lattice(*f, x0, y0, bw, bh, l);
+        if (l.maxU < 0 || l.maxV < 0 || l.minU > w - 1 || l.minV > h - 1) return;
         auto cubic = [](float t, float* k) {
             k[0] = ((-0.5f * t + 1) * t - 0.5f) * t; k[1] = (1.5f * t - 2.5f) * t * t + 1;
             k[2] = ((-1.5f * t + 2) * t + 0.5f) * t; k[3] = (0.5f * t - 0.5f) * t * t;
         };
-        const int top = (int)std::floor((y0 + 0.5f) * inv - 0.5f) - 1;
-        const int bottom = (int)std::floor((y0 + rows - 0.5f) * inv - 0.5f) + 2;
-        std::vector<float> src((size_t)(bottom - top + 1) * w * 3);
-        for (int y = top; y <= bottom; y++) for (int x = 0; x < w; x++)
-            demosaic(x, std::clamp(y, 0, h - 1), &src[((size_t)(y - top) * w + x) * 3]);
-        for (int y = 0; y < rows; y++) {
-            const float sy = (y0 + y + 0.5f) * inv - 0.5f;
-            const int iy = (int)std::floor(sy);
-            float ky[4], kx[4];
-            cubic(sy - iy, ky);
-            for (int x = 0; x < width; x++) {
-                const float sx = (x + 0.5f) * inv - 0.5f;
-                const int ix = (int)std::floor(sx);
-                cubic(sx - ix, kx);
-                float s[3] = {0, 0, 0};
-                for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
-                    const float* q = &src[((size_t)(iy - 1 + j - top) * w + std::clamp(ix - 1 + i, 0, w - 1)) * 3];
-                    const float k = ky[j] * kx[i];
-                    for (int c = 0; c < 3; c++) s[c] += k * q[c];
-                }
-                for (int c = 0; c < 3; c++) rgb[((size_t)y * width + x) * 3 + c] = s[c];
+        const int left = std::max(-2, (int)std::floor(l.minU) - 2), top = std::max(-2, (int)std::floor(l.minV) - 2);
+        const int right = std::min(w + 2, (int)std::ceil(l.maxU) + 3), bottom = std::min(h + 2, (int)std::ceil(l.maxV) + 3);
+        const int sw = right - left + 1;
+        std::vector<float> src((size_t)sw * (bottom - top + 1) * 3);
+        for (int y = top; y <= bottom; y++) for (int x = left; x <= right; x++)
+            demosaic(*f->raw, std::clamp(x, 0, w - 1), std::clamp(y, 0, h - 1), &src[((size_t)(y - top) * sw + x - left) * 3]);
+        for (int y = 0; y < bh; y++) for (int x = 0; x < bw; x++) {
+            const int q = y / STEP * l.w + x / STEP;
+            const float fu = (x % STEP) / (float)STEP, fv = (y % STEP) / (float)STEP;
+            const float a = (1 - fu) * (1 - fv), b = fu * (1 - fv), c = (1 - fu) * fv, d = fu * fv;
+            auto mix = [&](const std::vector<float>& m) { return a * m[q] + b * m[q + 1] + c * m[q + l.w] + d * m[q + l.w + 1]; };
+            const float u = mix(l.u), v = mix(l.v);
+            if (u < 0 || v < 0 || u > w - 1 || v > h - 1) continue;
+            const int ix = (int)std::floor(u), iy = (int)std::floor(v);
+            float kx[4], ky[4], o[3] = {0, 0, 0};
+            cubic(u - ix, kx);
+            cubic(v - iy, ky);
+            for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+                const float* p = &src[((size_t)(iy - 1 + j - top) * sw + ix - 1 + i - left) * 3];
+                for (int e = 0; e < 3; e++) o[e] += ky[j] * kx[i] * p[e];
             }
+            for (int e = 0; e < 3; e++) rgb[((size_t)y * stride + x) * 3 + e] = o[e] * mix(l.g[e]);
         }
     }
 };
@@ -862,7 +1171,8 @@ std::string Merger::prepare(const std::vector<Shot>& shots, double focalPx) {
     }
     const Shot& R = *first[refPosition];
 
-    int last = -1;
+    std::vector<int> heads;
+    std::map<int, int> headOf;
     for (auto& s : shots) {
         Frame f;
         f.raw.reset(new Dng);
@@ -873,71 +1183,71 @@ std::string Merger::prepare(const std::vector<Shot>& shots, double focalPx) {
         const double px = focalPx / 2 / std::max(5.0, R.distance);
         f.hintX = (s.up - R.up) * px;
         f.hintY = (s.right - R.right) * px;
-        if (&s == &R) last = (int)m.frames.size();
+        if (&s == &R) m.ref = (int)m.frames.size();
+        if (f.sharpest) { headOf[s.position] = (int)m.frames.size(); heads.push_back((int)m.frames.size()); }
         m.frames.push_back(std::move(f));
     }
-    m.ref = last;
-    Frame& ref = m.frames[m.ref];
-    m.w = ref.raw->w & ~1; m.h = ref.raw->h & ~1;
+    const Dng& rr = *m.frames[m.ref].raw;
+    m.w = rr.w & ~1; m.h = rr.h & ~1;
     m.hw = m.w / 2; m.hh = m.h / 2;
-    m.cw = (m.hw + CELL - 1) / CELL + 1; m.ch = (m.hh + CELL - 1) / CELL + 1;
-    for (auto& f : m.frames) if (f.raw->w != ref.raw->w || f.raw->h != ref.raw->h) return "The shots have different sizes";
-    ref.used = true;
+    for (auto& f : m.frames) if (f.raw->w != rr.w || f.raw->h != rr.h) return "The shots have different sizes";
     m.stats.positions = (int)first.size();
     progress = 10;
 
-    Img refContrast = contrast(halfLuma(*ref.raw));
-    Pyramid pyr = pyramid(refContrast);
-    Img quarter = box(pyr.l[1], 1);
-    auto features = describe(quarter, corners(quarter), 0);
+    std::vector<Impl::Spot> spots(heads.size());
+    parallel((int)heads.size(), 6, [&](int i) { if (!cancelled) spots[i] = m.describeFrame(m.frames[heads[i]]); });
+    if (cancelled) return "Stopped";
+    progress = 60;
+    const std::vector<int> order = m.place(heads, spots, cancelled);
+    if (cancelled) return "Stopped";
+    progress = 140;
 
-    std::vector<int> todo;
-    for (int i = 0; i < (int)m.frames.size(); i++) if (i != m.ref) todo.push_back(i);
+    m.mosaic = Img(m.CW, m.CH);
+    m.filled.assign((size_t)m.CW * m.CH, 0);
+    for (size_t i = 0; i < order.size(); i++) {
+        if (cancelled) return "Stopped";
+        Frame& f = m.frames[heads[order[i]]];
+        m.window(f);
+        const Img con = contrast(halfLuma(*f.raw));
+        f.used = i == 0 || m.align(f, con);
+        if (f.used) m.lay(f, con);
+        progress = 140 + 160 * (int)(i + 1) / (int)order.size();
+    }
+
+    // The other frames of each burst were taken from almost the same spot as the sharpest one.
+    std::vector<int> mates;
+    for (int i = 0; i < (int)m.frames.size(); i++)
+        if (!m.frames[i].sharpest && m.frames[headOf[m.frames[i].position]].used) mates.push_back(i);
     std::atomic<int> done{0};
-    std::vector<float> refCells[3];
-    m.cellColors(ref, true, refCells);
-    std::map<int, std::vector<int16_t>> views;
-    for (auto& [q, s] : first) views[q];
-    parallel((int)todo.size(), 6, [&](int i) {
+    parallel((int)mates.size(), 4, [&](int i) {
         if (cancelled) return;
-        Frame& f = m.frames[todo[i]];
-        f.used = m.align(f, pyr, features);
-        if (f.used) {
-            std::vector<float> c[3];
-            m.cellColors(f, false, c);
-            for (int k = 0; k < 3; k++) {
-                for (size_t q = 0; q < c[k].size(); q++) c[k][q] = c[k][q] > 0 && refCells[k][q] > 0 ? refCells[k][q] / c[k][q] : 0;
-                f.gain[k] = m.smooth(c[k], 1.2f);
-            }
-            if (f.sharpest) {
-                Img con = contrast(halfLuma(*f.raw));
-                auto& v = views[f.position];
-                v.assign((size_t)m.hw * m.hh, INT16_MIN);
-                for (int y = 0; y < m.hh; y++) for (int x = 0; x < m.hw; x++) {
-                    float a, b;
-                    f.toFrame((float)x, (float)y, a, b);
-                    if (a >= 1 && b >= 1 && a < m.hw - 2 && b < m.hh - 2)
-                        v[(size_t)y * m.hw + x] = (int16_t)std::lround(std::clamp(con.bilinear(a, b), -1.f, 3.f) * 4096);
-                }
-            }
+        Frame& f = m.frames[mates[i]];
+        const int head = headOf[f.position];
+        const Frame& h = m.frames[head];
+        const auto& spot = spots[std::find(heads.begin(), heads.end(), head) - heads.begin()];
+        const auto found = m.link(h, spot, f, m.describeFrame(f), false);
+        Mat Q;
+        std::vector<int> all(found.size());
+        for (size_t k = 0; k < all.size(); k++) all[k] = (int)k;
+        if (found.size() >= Impl::NEED && fit(found, all, m.hw / 2, Q)) {
+            f.H = mul(mul(mul({2, 0, 0.5, 0, 2, 0.5, 0, 0, 1}, Q), {0.5, 0, -0.25, 0, 0.5, -0.25, 0, 0, 1}), h.H);
+            m.window(f);
+            f.used = m.align(f, contrast(halfLuma(*f.raw)));
         }
-        progress = 10 + 440 * ++done / (int)todo.size();
+        progress = 300 + 150 * ++done / (int)mates.size();
     });
     if (cancelled) return "Stopped";
-    auto& rv = views[refPosition];
-    rv.resize((size_t)m.hw * m.hh);
-    for (size_t i = 0; i < rv.size(); i++) rv[i] = (int16_t)std::lround(refContrast.d[i] * 4096);
-    for (auto it = views.begin(); it != views.end();) it = it->second.empty() ? views.erase(it) : std::next(it);
-    // Burst mates borrow the trust map of their position, so they need it to exist.
-    for (auto& f : m.frames) if (!views.count(f.position)) f.used = false;
-    m.judge(views, refContrast);
-    m.flatten();
+    m.judge();
+    m.light();
     m.prepareColor();
+    m.mosaic = Img();
+    std::vector<uint8_t>().swap(m.filled);
     for (auto& f : m.frames) if (f.used) m.stats.framesUsed++;
-    m.stats.positionsUsed = (int)views.size();
-    m.stats.scale = m.stats.positionsUsed >= 6 ? 2 : m.stats.positionsUsed >= 2 ? 1.5 : 1;
-    m.stats.height = (int)(m.w * m.stats.scale);
-    m.stats.width = (int)(m.h * m.stats.scale);
+    m.stats.positionsUsed = (int)m.views.size();
+    const double limit = std::sqrt(100e6 / (4.0 * m.CW * m.CH));   // At most about 100 megapixels.
+    m.stats.scale = std::min(limit, m.stats.positionsUsed >= 6 ? 2 : m.stats.positionsUsed >= 2 ? 1.5 : 1);
+    m.stats.height = (int)(2 * m.CW * m.stats.scale);
+    m.stats.width = (int)(2 * m.CH * m.stats.scale);
     progress = 500;
     return "";
 }
@@ -948,9 +1258,7 @@ void Merger::render(bool merged, uint8_t* rgba, size_t strideBytes) {
     const int W = m.stats.height, H = m.stats.width, BAND = 128, PAD = 5;
     const int bands = (H + BAND - 1) / BAND;
     std::atomic<int> done{0};
-    // Sharpening undoes lens blur but also raises noise. Merging lowers noise, so it can take more.
     const float sigma = 0.6f * (float)m.stats.scale;
-    const float amount = merged ? 1 + std::min(2.5f, 0.35f * std::sqrt((float)m.stats.framesUsed)) : 1;
     float g[PAD + 1], gs = 0;
     for (int i = 0; i <= PAD; i++) { g[i] = std::exp(-i * i / (2 * sigma * sigma)); gs += i ? 2 * g[i] : g[i]; }
     for (float& v : g) v /= gs;
@@ -958,19 +1266,26 @@ void Merger::render(bool merged, uint8_t* rgba, size_t strideBytes) {
         if (cancelled) return;
         const int y0 = b * BAND, y1 = std::min(H, y0 + BAND), t = std::max(0, y0 - PAD), rows = std::min(H, y1 + PAD) - t;
         std::vector<float> rgb((size_t)W * rows * 3), luma((size_t)W * rows), tmp((size_t)W * rows);
-        if (merged) for (int x = 0; x < W; x += 128) m.block(x, t, std::min(128, W - x), rows, &rgb[(size_t)x * 3], W);
-        else m.singleRows(t, rows, W, rgb.data());
+        for (int x = 0; x < W; x += 128) {
+            if (merged) m.block(x, t, std::min(128, W - x), rows, &rgb[(size_t)x * 3], W);
+            else {
+                // Pick the frame per fixed block, so the overlapping rows of two bands agree.
+                for (int y = t; y < t + rows;) {
+                    const int end = std::min(t + rows, (y / BAND + 1) * BAND);
+                    m.singleBlock(x, y / BAND * BAND, std::min(128, W - x), end - y, &rgb[((size_t)(y - t) * W + x) * 3], W, y % BAND);
+                    y = end;
+                }
+            }
+        }
         const float inv = (float)(1 / m.stats.scale);
-        for (int y = 0; y < rows; y++) for (int x = 0; x < W; x++) {
-            float* q = &rgb[((size_t)y * W + x) * 3];
-            const float hx = x * inv / 2, hy = (t + y) * inv / 2;
-            float c[3];
-            for (int k = 0; k < 3; k++) c[k] = q[k] * m.cell(m.flat[k], hx, hy);
+        for (size_t i = 0; i < luma.size(); i++) {
+            float* q = &rgb[i * 3];
+            const float c[3] = {q[0], q[1], q[2]};
             for (int k = 0; k < 3; k++) {
                 float v = (float)(m.color[k * 3] * c[0] + m.color[k * 3 + 1] * c[1] + m.color[k * 3 + 2] * c[2]);
                 q[k] = m.curve[(int)(std::clamp(v, 0.f, 1.f) * 4096)];
             }
-            luma[(size_t)y * W + x] = 0.25f * q[0] + 0.6f * q[1] + 0.15f * q[2];
+            luma[i] = 0.25f * q[0] + 0.6f * q[1] + 0.15f * q[2];
         }
         for (int y = 0; y < rows; y++) for (int x = 0; x < W; x++) {
             float s = 0;
@@ -980,6 +1295,8 @@ void Merger::render(bool merged, uint8_t* rgba, size_t strideBytes) {
         for (int y = y0 - t; y < y1 - t; y++) for (int x = 0; x < W; x++) {
             float s = 0;
             for (int i = -PAD; i <= PAD; i++) s += g[std::abs(i)] * tmp[(size_t)std::clamp(y + i, 0, rows - 1) * W + x];
+            // Sharpening undoes lens blur but also raises noise. Merging lowers noise, so it can take more.
+            const float amount = merged ? 1 + std::min(2.5f, 0.35f * std::sqrt(m.cell(m.depth, x * inv / 2, (t + y) * inv / 2))) : 1;
             const float add = amount * (luma[(size_t)y * W + x] - s);
             const float* q = &rgb[((size_t)y * W + x) * 3];
             uint8_t* o = rgba + (size_t)x * strideBytes + (size_t)(H - 1 - (y + t)) * 4;

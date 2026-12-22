@@ -16,6 +16,9 @@ struct Dng {
     double neutral[3] = {1, 1, 1};
     double forward[9] = {0};
     bool hasForward = false;
+    double matrix[9] = {0};                  // XYZ to camera
+    double calibration[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    bool hasMatrix = false;
 
     Dng() = default;
     Dng(const Dng&) = delete;
@@ -81,7 +84,7 @@ private:
         size_t ifd = u(4, 4);
         if (!in(ifd, 2)) return false;
         int n = u(ifd, 2);
-        Tag offsets, perStrip, blackTag, f1, f2, cfaTag;
+        Tag offsets, perStrip, blackTag, f1, f2, m1, m2, c1, c2, cfaTag;
         int bits = 16, compression = 1;
         for (int i = 0; i < n; i++) {
             size_t e = ifd + 2 + 12 * (size_t)i;
@@ -103,6 +106,10 @@ private:
                 case 50714: blackTag = t; break;
                 case 50717: white = (float)num(t, 0); break;
                 case 50728: for (int k = 0; k < 3; k++) neutral[k] = num(t, k); break;
+                case 50721: m1 = t; break;
+                case 50722: m2 = t; break;
+                case 50723: c1 = t; break;
+                case 50724: c2 = t; break;
                 case 50964: f1 = t; break;
                 case 50965: f2 = t; break;
             }
@@ -114,12 +121,16 @@ private:
         }
         for (int i = 0; i < 4 && blackTag.count; i++) black[i] = (float)num(blackTag, blackTag.count >= 4 ? i : 0);
         for (double& v : neutral) if (!(v > 0.01)) v = 1;
-        if (f1.count == 9 || f2.count == 9) {
-            hasForward = true;
-            // The phone's torch sits between the two calibration lights, so use the average.
+        // The phone's torch sits between the two calibration lights, so use the average.
+        auto average = [&](const Tag& a, const Tag& b, double* o) {
+            if (a.count != 9 && b.count != 9) return false;
             for (int i = 0; i < 9; i++)
-                forward[i] = f1.count != 9 ? num(f2, i) : f2.count != 9 ? num(f1, i) : (num(f1, i) + num(f2, i)) / 2;
-        }
+                o[i] = a.count != 9 ? num(b, i) : b.count != 9 ? num(a, i) : (num(a, i) + num(b, i)) / 2;
+            return true;
+        };
+        hasForward = average(f1, f2, forward);
+        hasMatrix = average(m1, m2, matrix);
+        average(c1, c2, calibration);
         int rps = perStrip.count ? (int)num(perStrip, 0) : h;
         if (rps <= 0) return false;
         rows.resize(h);

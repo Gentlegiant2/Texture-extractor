@@ -11,7 +11,7 @@ object ScanStore {
     private const val FORMAT = "yyyyMMdd-HHmmss"
 
     class Scan(val dir: File, val title: String, val positions: Int, val bytes: Long) {
-        val merged get() = File(dir, MergeJob.MERGED).exists()
+        val merged get() = MergeJob.isReady(dir)
     }
 
     private fun root(context: Context) = File(context.getExternalFilesDir(null) ?: context.filesDir, "scans")

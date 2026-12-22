@@ -16,21 +16,25 @@ textures with normal and height maps. Target phone: Galaxy S26 Ultra.
 - Reject blurry shots. Keep the RAW files so scans can be reprocessed, with an easy way to delete them.
 
 ## Roadmap
-Camera check (done) -> guided capture (done) -> merge (0.4) -> normals and height -> larger areas, tiling, export
+Camera check (done) -> guided capture (done) -> merge of the whole area (0.5) -> normals and height -> tiling, export
 
 ## Merge (app/src/main/cpp)
 `merge.cpp` is plain C++ with no Android code, so it can be compiled and tested on a computer.
-It picks the shot with the most neighbours as the reference and only covers that shot's area (larger areas come later).
-Steps: feature matching and homography -> local flow on a 16 px grid at half resolution (its leftover shift is
-parallax, which the height step can use) -> per-cell brightness matching -> trust map against the median view ->
-RAW pixels from all frames gathered straight into the output -> flash falloff removed -> sharpening.
-Output is 2x per side from 6 positions, 1.5x from 2, 1x from one.
+The shot with the most neighbours sets the viewpoint, and the canvas grows to cover everything the placed shots saw
+(up to 6 frames of area and about 100 MP). Uncovered corners stay black.
+Steps: match neighbouring shots pairwise -> settle all homographies together -> align each shot to the growing mosaic
+with local flow on a 16 px grid at half resolution (its leftover shift is parallax, which the height step can use) ->
+trust map against the median view -> separate flash falloff from surface color, one gain map per frame -> RAW pixels
+from all frames gathered straight into the output -> sharpening.
+Output is up to 2x per side from 6 positions, 1.5x from 2, 1x from one.
+Color: if the DNG has no usable white point (0.3 scans store 1,1,1), white is computed for a 5000 K torch.
+Raise `ENGINE` in MergeJob.kt when results improve, so old merges are redone on opening.
 Tested on simulated scans: detail just past a single shot's pixel limit matched the truth 0.71 vs 0.39.
 
 ## Scan files
 `<external files>/scans/<yyyyMMdd-HHmmss>/`: `scan.json` (lens data), `shots.jsonl` (one line per position),
 `pNNN_litN.dng`, `pNNN_dark.dng`, `thumb.jpg`,
-`merged.jpg`, `single.jpg` (reference shot alone, same size) and `merge.json`. Tracked x/y are rough cm, right and up as seen on screen.
+`merged.jpg`, `single.jpg` (one frame per spot, same size) and `merge.json`. Tracked x/y are rough cm, right and up as seen on screen.
 
 ## How testing works
 Push to `main` -> GitHub Actions (`.github/workflows/build.yml`) builds a signed APK and

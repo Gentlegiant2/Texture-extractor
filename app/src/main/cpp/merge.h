@@ -1,4 +1,4 @@
-// Merges the RAW shots of one scan into a single sharper image, from the viewpoint of one reference shot.
+// Merges the RAW shots of one scan into a single sharper image, covering everything the shots saw.
 // No Android code here, so it can be built and tested on any computer.
 #pragma once
 #include <atomic>
@@ -18,6 +18,7 @@ struct MergeStats {
     int positions = 0, positionsUsed = 0, framesUsed = 0;
     int width = 0, height = 0;   // Upright output size.
     double scale = 1;
+    bool whiteFromFlash = false; // The files had no usable white balance.
 };
 
 class Merger {
@@ -27,7 +28,7 @@ public:
     // Lines everything up. Returns an empty string, or a message for the user.
     std::string prepare(const std::vector<Shot>& shots, double focalPx);
     const MergeStats& stats() const;
-    // Writes upright RGBA pixels. merged = false gives the reference shot alone, for comparison.
+    // Writes upright RGBA pixels. merged = false uses only one frame for each spot, for comparison.
     void render(bool merged, uint8_t* rgba, size_t strideBytes);
     std::atomic<int> progress{0};      // 0 to 1000
     std::atomic<bool> cancelled{false};

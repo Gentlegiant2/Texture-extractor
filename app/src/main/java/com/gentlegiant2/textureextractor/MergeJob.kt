@@ -21,6 +21,8 @@ object MergeJob {
     const val MERGED = "merged.jpg"
     const val SINGLE = "single.jpg"
     private const val MAX_POSITIONS = 40
+    /** Raise this when merging improves, so older results are redone when opened. */
+    private const val ENGINE = 2
 
     @Volatile private var dir: File? = null
     @Volatile private var native: NativeMerger? = null
@@ -28,7 +30,11 @@ object MergeJob {
     private val errors = HashMap<String, String>()
 
     fun isRunning(d: File) = dir == d
-    fun isBusy() = dir != null
+
+    /** True when this scan has a result made by the current version. */
+    fun isReady(d: File) = File(d, MERGED).exists() && try {
+        JSONObject(File(d, "merge.json").readText()).optInt("engine", 1) >= ENGINE
+    } catch (e: Exception) { false }
 
     /** The reason the last merge of this scan failed, if it did. */
     @Synchronized fun error(d: File): String? = errors[d.path]
@@ -96,6 +102,7 @@ object MergeJob {
                 File(d, "merge.json").writeText(JSONObject()
                     .put("positions", s[0].toInt()).put("positions_used", s[1].toInt()).put("frames_used", s[2].toInt())
                     .put("width", s[3].toInt()).put("height", s[4].toInt()).put("scale", s[5])
+                    .put("white_from_flash", s[6] > 0).put("engine", ENGINE)
                     .put("seconds", (SystemClock.elapsedRealtime() - started) / 1000).toString())
                 // The merged image goes last, because its presence means the result is complete.
                 if (!single.renameTo(File(d, SINGLE)) || !merged.renameTo(File(d, MERGED))) return "Could not save the merged image"

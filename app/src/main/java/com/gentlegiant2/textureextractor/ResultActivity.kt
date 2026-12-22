@@ -124,6 +124,7 @@ class ResultActivity : Activity() {
             "${intent.getStringExtra(TITLE)}: ${o.getInt("width")} x ${o.getInt("height")} (%.0f MP)\n".format(mp) +
                 "Used ${o.getInt("positions_used")} of ${o.getInt("positions")} shots, " +
                 "${o.getInt("frames_used")} RAW frames, ${o.getInt("seconds")} s\n" +
+                (if (o.optBoolean("white_from_flash")) "Color set from the flash light\n" else "Color set by the camera\n") +
                 "Pinch or double-tap to zoom, then drag to move around"
         } catch (e: Exception) { "Merged" }
         stage.removeAllViews()

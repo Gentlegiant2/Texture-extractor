@@ -47,6 +47,7 @@ class ScanCamera(
     context: Context,
     private val texture: SurfaceTexture,
     private val dir: File,
+    private val mode: ScanMode,
     /** Shots from earlier in this scan, if the app was left and reopened. */
     earlier: List<Pair<Double, Double>>,
     private val listener: Listener,
@@ -92,10 +93,11 @@ class ScanCamera(
 
     private val manager = context.getSystemService(CameraManager::class.java)
     private val sensors = context.getSystemService(SensorManager::class.java)
-    private val id = "0"
+    private val id = if (mode == ScanMode.CLOSE) findCloseLens() else "0"
     private val cc = manager.getCameraCharacteristics(id)
-    private val mainLens: String? = findMainLens()
-    private val focalPx = cc.get(CC.LENS_INTRINSIC_CALIBRATION)?.get(0)?.toDouble()?.takeIf { it > 0 } ?: 2829.0
+    private val mainLens: String? = if (mode == ScanMode.CLOSE) null else findMainLens()
+    private val focalPx = cc.get(CC.LENS_INTRINSIC_CALIBRATION)?.get(0)?.toDouble()?.takeIf { it > 0 }
+        ?: if (mode == ScanMode.CLOSE) 1633.0 else 2829.0
     private val rawSize = cc.get(CC.SCALER_STREAM_CONFIGURATION_MAP)!!
         .getOutputSizes(ImageFormat.RAW_SENSOR).maxByOrNull { it.width.toLong() * it.height }!!
     private val smallSize = best(cc.get(CC.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(ImageFormat.YUV_420_888), 640)
@@ -143,6 +145,14 @@ class ScanCamera(
     @Volatile private var tapped = false
 
     fun shootNow() { tapped = true }
+
+    /** The rear camera, other than the main one, that focuses closest and can shoot RAW. */
+    private fun findCloseLens(): String = manager.cameraIdList.filter { it != "0" }.mapNotNull {
+        val c = manager.getCameraCharacteristics(it)
+        val near = c.get(CC.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        val raw = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in (c.get(CC.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf())
+        if (c.get(CC.LENS_FACING) == CameraMetadata.LENS_FACING_BACK && raw && near >= 14f) it to near else null
+    }.maxByOrNull { it.second }?.first ?: throw IllegalStateException("this phone has no close-up lens that apps can use")
 
     private fun findMainLens(): String? {
         val focal = cc.get(CC.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
@@ -280,7 +290,7 @@ class ScanCamera(
         distance = r.get(CaptureResult.LENS_FOCUS_DISTANCE)?.takeIf { it > 0.05f }?.let { 100.0 / it }
 
         // Sensor axes to screen axes: the sensor sits a quarter turn from the upright screen.
-        val cmPerPx = (distance ?: 15.0) / (focalPx / rawSize.width * Tracker.W)
+        val cmPerPx = (distance ?: mode.distance) / (focalPx / rawSize.width * Tracker.W)
         originX += (tracker.y - lastTrackY) * cmPerPx
         originY += (tracker.x - lastTrackX) * cmPerPx
         lastTrackX = tracker.x
@@ -297,7 +307,7 @@ class ScanCamera(
         // A real move lasts longer than the buzz after a shot.
         if (still) stillAt = now else if (now - stillAt > 250) stirred = true
         val steady = steadySince != 0L && now - steadySince > 200
-        val step = 2.0 * (distance ?: 15.0) / 15.0
+        val step = mode.step * (distance ?: mode.distance) / mode.distance
         val moved = !shotHere || (lostSinceShot && stirred) || hypot(originX - shotX, originY - shotY) > step
 
         val lens = r.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
@@ -513,7 +523,7 @@ class ScanCamera(
 
     private fun describeScan(o: JSONObject) {
         fun floats(v: FloatArray?) = JSONArray().also { a -> v?.forEach { a.put(it.toDouble()) } }
-        o.put("camera", id).put("lens", mainLens ?: JSONObject.NULL)
+        o.put("mode", mode.name).put("camera", id).put("lens", mainLens ?: JSONObject.NULL)
             .put("width", rawSize.width).put("height", rawSize.height)
             .put("intrinsics", floats(cc.get(CC.LENS_INTRINSIC_CALIBRATION)))
             .put("distortion", floats(cc.get(CC.LENS_DISTORTION)))

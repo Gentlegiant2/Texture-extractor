@@ -24,6 +24,8 @@ class ScanResult(val dir: File) {
     val heightRangeMm = o.getDouble("height_range_mm")
     val mmPerMapPixel = o.getDouble("mm_per_map_pixel")
     val guessed = o.optBoolean("maps_guessed")
+    val roughness = o.getDouble("roughness")
+    val roughnessMeasured = o.getDouble("roughness_measured")
     val whiteFromFlash = o.optBoolean("white_from_flash")
     val positions = o.getInt("positions")
     val positionsUsed = o.getInt("positions_used")

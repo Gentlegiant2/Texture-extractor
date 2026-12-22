@@ -14,9 +14,9 @@ class NativeMerger {
     external fun create(): Long
     external fun destroy(handle: Long)
     external fun progress(handle: Long): Int
-    external fun prepare(handle: Long, files: Array<String>, positions: IntArray, places: DoubleArray, focal: Double): String
+    external fun prepare(handle: Long, files: Array<String>, positions: IntArray, places: DoubleArray, optics: DoubleArray): String
     external fun stats(handle: Long): DoubleArray
-    external fun maps(handle: Long, normal: Bitmap, height: ByteBuffer): Boolean
+    external fun maps(handle: Long, normal: Bitmap, height: ByteBuffer, rough: ByteBuffer): Boolean
     external fun render(handle: Long, merged: Boolean, bitmap: Bitmap): Boolean
 }
 
@@ -25,11 +25,12 @@ object MergeJob {
     const val MERGED = "merged.jpg"
     const val SINGLE = "single.jpg"
     const val NORMAL = "normal.png"
+    const val ROUGH = "roughness.png"
     /** 16 bit heights, little endian, row by row, the same size as the normal map. */
     const val HEIGHT = "height.r16"
     private const val MAX_POSITIONS = 40
     /** Raise this when merging improves, so older results are redone when opened. */
-    private const val ENGINE = 3
+    private const val ENGINE = 4
 
     @Volatile private var dir: File? = null
     @Volatile private var native: NativeMerger? = null
@@ -88,13 +89,16 @@ object MergeJob {
                 places += o.optDouble("distance_cm", 15.0)
             }
         }
-        val focal = JSONObject(File(d, "scan.json").readText()).optJSONArray("intrinsics")
-            ?.optDouble(0, 0.0)?.takeIf { it > 0 } ?: 2829.0
+        val lens = JSONObject(File(d, "scan.json").readText())
+        // Android lists focal length x and y, then the center x and y.
+        fun at(list: String, i: Int) = lens.optJSONArray(list)?.optDouble(i, 0.0)?.takeIf { it.isFinite() } ?: 0.0
+        val optics = doubleArrayOf(at("intrinsics", 0).takeIf { it > 0 } ?: 2829.0, at("intrinsics", 2), at("intrinsics", 3)) +
+            DoubleArray(5) { at("distortion", it) }
 
         val merger = NativeMerger()
         synchronized(this) { handle = merger.create(); native = merger }
         try {
-            val error = merger.prepare(handle, files.toTypedArray(), positions.toIntArray(), places.toDoubleArray(), focal)
+            val error = merger.prepare(handle, files.toTypedArray(), positions.toIntArray(), places.toDoubleArray(), optics)
             if (error.isNotEmpty()) return error
             val s = merger.stats(handle)
             val mapW = s[11].toInt()
@@ -102,10 +106,18 @@ object MergeJob {
             val normal = Bitmap.createBitmap(mapW, mapH, Bitmap.Config.ARGB_8888)
             try {
                 val height = ByteBuffer.allocateDirect(mapW * mapH * 2)
-                if (!merger.maps(handle, normal, height)) return "Could not make the normal map"
+                val rough = ByteBuffer.allocateDirect(mapW * mapH)
+                if (!merger.maps(handle, normal, height, rough)) return "Could not make the normal map"
                 FileOutputStream(File(d, HEIGHT)).channel.use { c -> while (height.hasRemaining()) c.write(height) }
                 val ok = File(d, NORMAL).outputStream().buffered().use { normal.compress(Bitmap.CompressFormat.PNG, 100, it) }
                 if (!ok) return "Could not save the normal map"
+                val row = IntArray(mapW)
+                for (y in 0 until mapH) {
+                    for (x in row.indices) { val v = rough.get(y * mapW + x).toInt() and 0xff; row[x] = (0xff shl 24) or (v shl 16) or (v shl 8) or v }
+                    normal.setPixels(row, 0, mapW, 0, y, mapW, 1)
+                }
+                val saved = File(d, ROUGH).outputStream().buffered().use { normal.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                if (!saved) return "Could not save the roughness map"
             } finally {
                 normal.recycle()
             }
@@ -124,7 +136,8 @@ object MergeJob {
                     .put("white_from_flash", s[6] > 0)
                     .put("crop", JSONArray(s.slice(7..10).map { it.toInt() }))
                     .put("map_width", mapW).put("map_height", mapH)
-                    .put("height_range_mm", s[13]).put("maps_guessed", s[14] > 0).put("mm_per_map_pixel", s[15]).put("engine", ENGINE)
+                    .put("height_range_mm", s[13]).put("maps_guessed", s[14] > 0).put("mm_per_map_pixel", s[15])
+                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("engine", ENGINE)
                     .put("seconds", (SystemClock.elapsedRealtime() - started) / 1000).toString())
                 // The merged image goes last, because its presence means the result is complete.
                 if (!single.renameTo(File(d, SINGLE)) || !merged.renameTo(File(d, MERGED))) return "Could not save the merged image"

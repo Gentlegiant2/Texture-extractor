@@ -28,9 +28,9 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
 
-/** Shows a scan's color, normal and height maps on 3D shapes. */
+/** Shows a scan's color, normal, height and roughness maps on 3D shapes. */
 class ModelActivity : Activity() {
-    private class Maps(val color: Bitmap, val normal: Bitmap, val height: ByteBuffer, val hw: Int, val hh: Int,
+    private class Maps(val color: Bitmap, val normal: Bitmap, val rough: Bitmap, val height: ByteBuffer, val hw: Int, val hh: Int,
                        val aspect: Double, val liftPerWidth: Double)
 
     private lateinit var surface: GLSurfaceView
@@ -108,9 +108,9 @@ class ModelActivity : Activity() {
                 addView(surface, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 addView(note, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            // Relief at 100% is what was measured.
+            // Relief at 100% and shine in the middle are what was measured.
             addView(slider("Relief", 300, 100, { "$it%" }) { renderer.depth = it / 100f })
-            addView(slider("Shine", 100, 40, { "$it%" }) { renderer.roughness = 0.95f - 0.8f * it / 100f })
+            addView(slider("Shine", 100, 50, { if (it == 50) "as scanned" else "%+d".format(it * 2 - 100) }) { renderer.shine = (it - 50) / 50f })
             for (row in listOf(shapes, listOf(look, drag, times))) addView(LinearLayout(context).apply {
                 for (b in row) addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -148,6 +148,7 @@ class ModelActivity : Activity() {
             val map = r.onMap(area)
             val color = r.texture(MergeJob.MERGED, area, 4096)
             val normal = r.texture(MergeJob.NORMAL, map, 4096)
+            val rough = r.texture(MergeJob.ROUGH, map, 2048)
             // Heights only move the mesh, so a small averaged copy is enough. Row 0 is the bottom.
             val step = max(1, (max(map.width(), map.height()) + 1023) / 1024)
             val w = map.width() / step
@@ -163,7 +164,7 @@ class ModelActivity : Activity() {
             height.position(0)
             // Real size: the scan distance and the lens give millimeters per pixel.
             val widthMm = map.width() * r.mmPerMapPixel
-            val m = Maps(color, normal, height, w, h, area.width() / area.height().toDouble(), r.heightRangeMm / widthMm)
+            val m = Maps(color, normal, rough, height, w, h, area.width() / area.height().toDouble(), r.heightRangeMm / widthMm)
             runOnUiThread { maps = m; rebuild() }
         } catch (e: Exception) {
             runOnUiThread { note.text = "Could not load the maps: ${e.message ?: e}" }
@@ -177,17 +178,18 @@ class ModelActivity : Activity() {
         shapeButtons.forEachIndexed { i, b -> b.isSelected = i == shape; b.alpha = if (i == shape) 1f else 0.6f }
         val id = ++building
         val index = shape
+        val copies = repeat
         // At 1x, one copy of the texture spans one side of the cube.
         val across = repeat / 1.56
         val up = across * m.aspect
         thread {
-            val mesh = Models.build(index, across, up)
+            val mesh = Models.build(index, across, up, copies)
             runOnUiThread {
                 if (id != building) return@runOnUiThread
                 note.text = "Drag to turn, pinch to zoom"
                 surface.queueEvent {
-                    if (!renderer.hasMaps) renderer.setMaps(m.color, m.normal, m.height, m.hw, m.hh)
-                    renderer.setMesh(mesh, across.toFloat(), up.toFloat(), (m.liftPerWidth / across).toFloat())
+                    if (!renderer.hasMaps) renderer.setMaps(m.color, m.normal, m.rough, m.height, m.hw, m.hh)
+                    renderer.setMesh(mesh, across.toFloat(), up.toFloat(), (m.liftPerWidth / across).toFloat(), if (index == 2) 0.5f else 2f)
                 }
                 surface.requestRender()
             }
@@ -201,7 +203,7 @@ class ModelActivity : Activity() {
     private class Renderer(private val vertex: String, private val fragment: String, private val report: (String) -> Unit) : GLSurfaceView.Renderer {
         @Volatile var look = 0
         @Volatile var depth = 1f
-        @Volatile var roughness = 0.6f
+        @Volatile var shine = 0f
         @Volatile var distance = 4.2f
         var hasMaps = false; private set
 
@@ -216,6 +218,7 @@ class ModelActivity : Activity() {
         private var across = 1f
         private var up = 1f
         private var lift = 0f
+        private var blur = 2f
         private var pendingMesh: (() -> Unit)? = null
         private var pendingMaps: (() -> Unit)? = null
         private val names = HashMap<String, Int>()
@@ -236,21 +239,22 @@ class ModelActivity : Activity() {
             lightY = (lightY - dy).coerceIn(-1.5f, 1.5f)
         }
 
-        fun setMaps(color: Bitmap, normal: Bitmap, height: ByteBuffer, w: Int, h: Int) {
+        fun setMaps(color: Bitmap, normal: Bitmap, rough: Bitmap, height: ByteBuffer, w: Int, h: Int) {
             hasMaps = true
             // Kept, because Android may throw away everything on the graphics chip and ask for it again.
             pendingMaps = {
-                val ids = IntArray(3)
-                glGenTextures(3, ids, 0)
+                val ids = IntArray(4)
+                glGenTextures(4, ids, 0)
                 val most = FloatArray(1)
                 glGetFloatv(0x84FF, most, 0)     // Sharper textures at a slant, where supported.
                 while (glGetError() != GL_NO_ERROR) { /* Not supported everywhere, and not needed. */ }
-                for (i in 0..2) {
+                for (i in 0..3) {
                     glActiveTexture(GL_TEXTURE0 + i)
                     glBindTexture(GL_TEXTURE_2D, ids[i])
                     when (i) {
                         0 -> GLUtils.texImage2D(GL_TEXTURE_2D, 0, color, 0)
                         1 -> GLUtils.texImage2D(GL_TEXTURE_2D, 0, normal, 0)
+                        3 -> GLUtils.texImage2D(GL_TEXTURE_2D, 0, rough, 0)
                         else -> {
                             glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
                             glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED, GL_UNSIGNED_BYTE, height)
@@ -261,13 +265,14 @@ class ModelActivity : Activity() {
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-                    if (i < 2 && most[0] > 1) glTexParameterf(GL_TEXTURE_2D, 0x84FE, minOf(8f, most[0]))
+                    if (i != 2 && most[0] > 1) glTexParameterf(GL_TEXTURE_2D, 0x84FE, minOf(8f, most[0]))
                 }
             }
             if (program != 0) pendingMaps?.invoke()
         }
 
-        fun setMesh(mesh: Mesh, across: Float, up: Float, lift: Float) {
+        fun setMesh(mesh: Mesh, across: Float, up: Float, lift: Float, blur: Float) {
+            this.blur = blur
             this.across = across
             this.up = up
             this.lift = lift
@@ -350,11 +355,13 @@ class ModelActivity : Activity() {
             glUniform1f(at("uLift"), lift * depth)
             glUniform3f(at("uEye"), 0f, 0f, distance)
             glUniform1f(at("uDepth"), depth)
-            glUniform1f(at("uRoughness"), roughness)
+            glUniform1f(at("uShine"), shine)
+            glUniform1f(at("uBlur"), blur)
             glUniform1i(at("uLook"), look)
             glUniform1i(at("uColor"), 0)
             glUniform1i(at("uNormal"), 1)
             glUniform1i(at("uHeight"), 2)
+            glUniform1i(at("uRough"), 3)
             glBindVertexArray(array)
             glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, 0)
         }

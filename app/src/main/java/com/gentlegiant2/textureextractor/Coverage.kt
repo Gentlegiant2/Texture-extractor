@@ -1,10 +1,9 @@
 package com.gentlegiant2.textureextractor
 
 /** Turns the shot positions (cm, right and up as seen on screen) into the ratings and hints shown to the user. */
-class Coverage(private val shots: List<Pair<Double, Double>>) {
+class Coverage(private val shots: List<Pair<Double, Double>>, private val side: Double) {
     companion object { const val RECOMMENDED = 20 }
 
-    private val side = 2.0
     private val counts: Map<String, Int> = run {
         val (ox, oy) = shots.firstOrNull() ?: (0.0 to 0.0)
         mapOf(

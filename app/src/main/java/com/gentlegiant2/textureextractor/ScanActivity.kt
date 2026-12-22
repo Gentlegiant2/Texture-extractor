@@ -32,6 +32,9 @@ import kotlin.math.max
 import kotlin.math.min
 
 class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTextureListener {
+    companion object { const val MODE = "mode" }
+
+    private lateinit var mode: ScanMode
     private lateinit var preview: TextureView
     private lateinit var status: TextView
     private lateinit var info: TextView
@@ -47,6 +50,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        mode = ScanMode.valueOf(intent.getStringExtra(MODE) ?: ScanMode.NORMAL.name)
         dir = ScanStore.newDir(this)
         val dp = resources.displayMetrics.density
         val pad = (12 * dp).toInt()
@@ -63,7 +67,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             setBackgroundColor(0xa0000000.toInt())
             text = "Starting camera"
         }
-        map = MapView(this)
+        map = MapView(this, mode)
         detail = ImageView(this)
         val corner = (110 * dp).toInt()
         val mapSize = (150 * dp).toInt()
@@ -133,7 +137,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         if (camera != null || !resumed ||
             checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         try {
-            camera = ScanCamera(applicationContext, texture, dir, shots, this).also {
+            camera = ScanCamera(applicationContext, texture, dir, mode, shots, this).also {
                 it.auto = auto
                 it.open()
             }
@@ -147,8 +151,8 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     override fun onStatus(message: String, distanceCm: Double?, x: Double, y: Double) = runOnUiThread {
         if (SystemClock.elapsedRealtime() < problemUntil) return@runOnUiThread
         val distance = distanceCm?.let {
-            val advice = if (it < 12) ", back up a bit" else if (it > 19) ", closer for more detail" else ""
-            "\nabout ${it.toInt()} cm$advice"
+            val advice = if (it < mode.nearest) ", back up a bit" else if (it > mode.farthest) ", closer for more detail" else ""
+            (if (mode == ScanMode.CLOSE) "\nabout %.1f cm".format(it) else "\nabout ${it.toInt()} cm") + advice
         } ?: ""
         status.text = message + distance + if (tooFar(x, y)) "\nToo far from your last area. Move back a little" else ""
         map.move(x, y)
@@ -157,7 +161,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     /** A shot has to overlap a neighbour by about half, or it cannot be joined on. */
     private fun tooFar(x: Double, y: Double): Boolean {
         if (shots.isEmpty()) return false
-        return shots.minOf { hypot(x - it.first, y - it.second) } > 7
+        return shots.minOf { hypot(x - it.first, y - it.second) } > mode.reach
     }
 
     override fun onShot(shots: List<Pair<Double, Double>>, detail: Bitmap) = runOnUiThread {
@@ -185,8 +189,8 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     }
 
     private fun showProgress() {
-        val c = Coverage(shots)
-        info.text = "${shots.size} shots (about ${Coverage.RECOMMENDED} recommended)\n" +
+        val c = Coverage(shots, mode.step)
+        info.text = "${mode.title}, ${mode.distance.toInt()} cm away: ${shots.size} shots (about ${Coverage.RECOMMENDED} recommended)\n" +
             "Normals: ${c.normals}    Resolution: ${c.resolution}\n${c.hint}\n\nTap the picture to shoot by hand"
         map.show(shots)
     }
@@ -195,13 +199,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
      * Map of the scanned area. Each shot adds the patch it covered, and the view zooms out to fit everything.
      * The outlined box and ring show where the phone is now.
      */
-    class MapView(context: Context) : View(context) {
-        private companion object {
-            // Half the area one shot covers at 15 cm, in cm.
-            const val HALF_W = 8.1
-            const val HALF_H = 10.8
-        }
-
+    class MapView(context: Context, private val mode: ScanMode) : View(context) {
         private var shots: List<Pair<Double, Double>> = emptyList()
         private var nowX = 0.0
         private var nowY = 0.0
@@ -225,10 +223,10 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
 
         override fun onDraw(canvas: Canvas) {
             val all = shots + (nowX to nowY)
-            val left = all.minOf { it.first } - HALF_W
-            val right = all.maxOf { it.first } + HALF_W
-            val bottom = all.minOf { it.second } - HALF_H
-            val top = all.maxOf { it.second } + HALF_H
+            val left = all.minOf { it.first } - mode.halfWidth
+            val right = all.maxOf { it.first } + mode.halfWidth
+            val bottom = all.minOf { it.second } - mode.halfHeight
+            val top = all.maxOf { it.second } + mode.halfHeight
             val wantZoom = min(width / (right - left), height / (top - bottom)) * 0.94
             val glide = if (zoom == 0.0) 1.0 else 0.2
             zoom += (wantZoom - zoom) * glide
@@ -244,9 +242,9 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             g = ceil((viewY - reach) / 5) * 5
             while (g < viewY + reach) { canvas.drawLine(0f, py(g), width.toFloat(), py(g), grid); g += 5 }
             for ((sx, sy) in shots)
-                canvas.drawRect(px(sx - HALF_W), py(sy + HALF_H), px(sx + HALF_W), py(sy - HALF_H), patch)
+                canvas.drawRect(px(sx - mode.halfWidth), py(sy + mode.halfHeight), px(sx + mode.halfWidth), py(sy - mode.halfHeight), patch)
             for ((sx, sy) in shots) canvas.drawCircle(px(sx), py(sy), width / 40f, dot)
-            canvas.drawRect(px(nowX - HALF_W), py(nowY + HALF_H), px(nowX + HALF_W), py(nowY - HALF_H), ring)
+            canvas.drawRect(px(nowX - mode.halfWidth), py(nowY + mode.halfHeight), px(nowX + mode.halfWidth), py(nowY - mode.halfHeight), ring)
             canvas.drawCircle(px(nowX), py(nowY), width / 20f, ring)
         }
     }

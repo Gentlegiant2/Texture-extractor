@@ -26,12 +26,12 @@ import java.io.File
 import java.io.OutputStream
 import kotlin.concurrent.thread
 
-/** Merges a scan if needed, then shows its color, normal and height maps. */
+/** Merges a scan if needed, then shows its color, normal, height and roughness maps. */
 class ResultActivity : Activity() {
     companion object {
         const val DIR = "dir"
         const val TITLE = "title"
-        private val MAPS = listOf("Color", "Normal", "Height")
+        private val MAPS = listOf("Color", "Normal", "Height", "Roughness")
     }
 
     private lateinit var dir: File
@@ -108,7 +108,7 @@ class ResultActivity : Activity() {
 
     override fun onDestroy() { ticker.removeCallbacksAndMessages(null); super.onDestroy() }
 
-    /** Picture numbers in the viewer: 0 merged, 1 unmerged, 2 normal, 3 height. */
+    /** Picture numbers in the viewer: 0 merged, 1 unmerged, 2 normal, 3 height, 4 roughness. */
     private fun picture() = if (map == 0) 0 else map + 1
 
     private fun labels() {
@@ -164,11 +164,14 @@ class ResultActivity : Activity() {
             "${r.positionsUsed} of ${r.positions} shots, ${r.seconds} s\n" +
             (if (r.guessed) "Relief is only guessed. Scan at least 3 positions to measure it\n"
             else "Relief: about %.1f mm from lowest to highest\n".format(r.heightRangeMm)) +
+            (if (r.guessed) "" else "Shine: %s, measured on %.0f%% of the area and estimated elsewhere\n".format(
+                if (r.roughness < 0.35) "glossy" else if (r.roughness < 0.6) "satin" else "matte", r.roughnessMeasured * 100)) +
             "Pinch or double-tap to zoom, then drag"
         stage.removeAllViews()
         viewer = CompareView(this, listOf(File(dir, MergeJob.MERGED), File(dir, MergeJob.SINGLE)), listOf(
             { BitmapFactory.decodeFile(File(dir, MergeJob.NORMAL).path) },
             { r.heightPicture(r.onMap(r.area(crop))) },
+            { BitmapFactory.decodeFile(File(dir, MergeJob.ROUGH).path) },
         )).also {
             it.bounds = r.area(crop)
             it.index = picture()
@@ -190,10 +193,11 @@ class ResultActivity : Activity() {
                     else part(File(dir, MergeJob.MERGED), r.crop, Bitmap.CompressFormat.JPEG, 97, out)
                 }
                 val area = r.onMap(r.area(cropped))
-                export("$name-normal.png", "image/png") { out ->
-                    if (!cropped) File(dir, MergeJob.NORMAL).inputStream().use { it.copyTo(out) }
-                    else part(File(dir, MergeJob.NORMAL), area, Bitmap.CompressFormat.PNG, 100, out)
-                }
+                for ((label, file) in listOf("normal" to MergeJob.NORMAL, "roughness" to MergeJob.ROUGH))
+                    export("$name-$label.png", "image/png") { out ->
+                        if (!cropped) File(dir, file).inputStream().use { it.copyTo(out) }
+                        else part(File(dir, file), area, Bitmap.CompressFormat.PNG, 100, out)
+                    }
                 export("$name-height.png", "image/png") { out ->
                     val h = r.heights()
                     Png16.write(out, area.width(), area.height()) { y, row ->
@@ -201,7 +205,7 @@ class ResultActivity : Activity() {
                         h.get(row)
                     }
                 }
-                "Saved color, normal and height to Pictures/Texture Extractor"
+                "Saved color, normal, height and roughness to Pictures/Texture Extractor"
             } catch (e: Exception) { "Could not save: ${e.message ?: e}"
             } catch (e: OutOfMemoryError) { "Not enough memory. Close other apps and try again" }
             runOnUiThread {

@@ -31,9 +31,12 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             addView(label("Texture Extractor $version", 22f))
-            addView(Button(context).apply {
-                text = "New scan"
-                setOnClickListener { startActivity(Intent(context, ScanActivity::class.java)) }
+            addView(label("New scan", 16f).apply { setPadding(0, pad, 0, 0) })
+            addView(LinearLayout(context).apply {
+                for (mode in ScanMode.entries) addView(Button(context).apply {
+                    text = "${mode.title}\n${mode.distance.toInt()} cm away"
+                    setOnClickListener { startActivity(Intent(context, ScanActivity::class.java).putExtra(ScanActivity.MODE, mode.name)) }
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             })
             addView(ScrollView(context).apply { addView(list) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(Button(context).apply {

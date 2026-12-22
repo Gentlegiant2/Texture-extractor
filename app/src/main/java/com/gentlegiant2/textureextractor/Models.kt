@@ -19,14 +19,16 @@ class Mesh(val vertices: FloatArray, val indices: IntArray)
 
 object Models {
     const val STRIDE = 12
-    val NAMES = listOf("Cube", "Sphere", "Vase", "Knot")
+    val NAMES = listOf("Cube", "Sphere", "Plane", "Vase")
+    /** Texture position that marks a vertex as bare, without the scan on it. */
+    private const val PLAIN = -10f
 
-    /** repeatU and repeatV: how often the texture repeats per model unit. */
-    fun build(index: Int, repeatU: Double, repeatV: Double): Mesh = when (index) {
+    /** repeatU and repeatV: how often the texture repeats per model unit. copies: the repeat setting itself. */
+    fun build(index: Int, repeatU: Double, repeatV: Double, copies: Int): Mesh = when (index) {
         0 -> cube()
         1 -> sphere(repeatU, repeatV)
-        2 -> vase(repeatU, repeatV)
-        else -> knot(repeatU, repeatV)
+        2 -> plane(repeatU, repeatV, copies)
+        else -> vase(repeatU, repeatV)
     }
 
     private class V(val x: Double, val y: Double, val z: Double) {
@@ -145,28 +147,33 @@ object Models {
         return join(listOf(outside, inside, base))
     }
 
-    private fun knot(ru: Double, rv: Double): Mesh {
-        val tube = 0.27
-        fun path(t: Double): V {
-            val r = 0.72 + 0.27 * cos(3 * t)
-            return V(r * cos(2 * t), r * sin(2 * t), 0.36 * sin(3 * t))
+    /** The scan as a flat panel in its own proportions, with a plain back. */
+    private fun plane(ru: Double, rv: Double, copies: Int): Mesh {
+        val long = 2.1
+        val w = 1 / ru
+        val h = 1 / rv
+        val x = long / 2 * w / max(w, h)
+        val y = long / 2 * h / max(w, h)
+        // The panel does not grow with more repeats, so its relief has to shrink with the picture.
+        val size = 2 * x * ru / copies
+        val nu = (420 * x / (long / 2)).roundToInt().coerceAtLeast(40)
+        val nv = (420 * y / (long / 2)).roundToInt().coerceAtLeast(40)
+        // Relief settles down at the very edge, so the front stays joined to the sides.
+        val front = sheet(nu, nv, copies * w, copies * h, { a, b -> size * (minOf(a, 1 - a, b, 1 - b) * 40).coerceAtMost(1.0) }) { a, b ->
+            V((2 * a - 1) * x, (2 * b - 1) * y, 0.0)
         }
-        var length = 0.0
-        val steps = 2000
-        for (i in 0 until steps) {
-            val d = path(2 * PI * (i + 1) / steps) - path(2 * PI * i / steps)
-            length += sqrt(d dot d)
+        val z = 0.05
+        fun plain(m: Mesh): Mesh {
+            for (k in 0 until m.vertices.size / STRIDE) { m.vertices[k * STRIDE + 10] = PLAIN; m.vertices[k * STRIDE + 11] = PLAIN }
+            return m
         }
-        return sheet(900, 72, close(length, ru), close(2 * PI * tube, rv)) { a, b ->
-            val t = 2 * PI * a
-            val c = path(t)
-            val along = (path(t + 1e-3) - path(t - 1e-3)).unit()
-            // The direction away from the middle never lines up with the path, so the tube does not twist or flip.
-            val away = V(c.x, c.y, 0.0)
-            val n1 = (away - along * (away dot along)).unit()
-            val n2 = along cross n1
-            val s = 2 * PI * b
-            c + (n1 * cos(s) - n2 * sin(s)) * tube
-        }
+        fun side(at: (Double, Double) -> V) = plain(sheet(1, 1, 1.0, 1.0, { _, _ -> 0.0 }, at))
+        return join(listOf(front,
+            side { a, b -> V((1 - 2 * a) * x, (2 * b - 1) * y, -z) },
+            side { a, b -> V(x, (2 * b - 1) * y, -z * a) },
+            side { a, b -> V(-x, (2 * b - 1) * y, -z * (1 - a)) },
+            side { a, b -> V((2 * a - 1) * x, y, -z * b) },
+            side { a, b -> V((2 * a - 1) * x, -y, -z * (1 - b)) },
+        ))
     }
 }

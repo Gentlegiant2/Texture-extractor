@@ -14,6 +14,13 @@ struct Shot {
     double distance;     // Rough distance to the surface in cm.
 };
 
+// How the lens draws a picture, in full RAW pixels, as Android reports it.
+struct Lens {
+    double focal = 2829;
+    double cx = 0, cy = 0;       // 0 means the middle of the picture.
+    double k[5] = {0, 0, 0, 0, 0};   // Three radial and two tangential distortion numbers.
+};
+
 struct MergeStats {
     int positions = 0, positionsUsed = 0, framesUsed = 0;
     int width = 0, height = 0;   // Upright output size.
@@ -23,6 +30,9 @@ struct MergeStats {
     int mapWidth = 0, mapHeight = 0;   // Upright size of the normal and height maps.
     double mmPerMapPixel = 0;
     double heightRange = 0;      // Millimeters between height 0 and 65535.
+    double roughness = 1;        // Typical roughness, 0 mirror to 1 matte.
+    double roughnessMeasured = 0;    // Share of the scan where the glare was seen well enough to measure it.
+    bool lensCorrected = false;  // The reported lens distortion made the shots fit together better.
     bool mapsGuessed = false;    // Too few positions to measure relief, so it is guessed from brightness.
 };
 
@@ -31,12 +41,12 @@ public:
     Merger();
     ~Merger();
     // Lines everything up. Returns an empty string, or a message for the user.
-    std::string prepare(const std::vector<Shot>& shots, double focalPx);
+    std::string prepare(const std::vector<Shot>& shots, const Lens& lens);
     const MergeStats& stats() const;
     // Writes upright RGBA pixels. merged = false uses only one frame for each spot, for comparison.
     void render(bool merged, uint8_t* rgba, size_t strideBytes);
-    // Normal map (RGBA, OpenGL style, green points up) and 16 bit height map, both upright.
-    void maps(uint8_t* rgba, size_t strideBytes, uint16_t* height) const;
+    // Normal map (RGBA, OpenGL style, green points up), 16 bit height map and 8 bit roughness, all upright.
+    void maps(uint8_t* rgba, size_t strideBytes, uint16_t* height, uint8_t* rough) const;
     std::atomic<int> progress{0};      // 0 to 1000
     std::atomic<bool> cancelled{false};
 private:

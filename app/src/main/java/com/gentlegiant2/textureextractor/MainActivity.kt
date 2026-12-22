@@ -14,6 +14,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import java.io.File
 import kotlin.concurrent.thread
 
@@ -64,12 +65,23 @@ class MainActivity : Activity() {
                 addView(ImageView(context).apply { setImageBitmap(thumb) }, LinearLayout.LayoutParams(pad * 4, pad * 5))
                 addView(label("${scan.title}\n${scan.positions} shots, ${ScanStore.size(scan.bytes)}", 16f)
                     .apply { setPadding(pad, 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                if (scan.positions > 0) addView(Button(context).apply {
+                    text = if (scan.merged) "Open" else "Merge"
+                    setOnClickListener {
+                        startActivity(Intent(context, ResultActivity::class.java)
+                            .putExtra(ResultActivity.DIR, scan.dir.path).putExtra(ResultActivity.TITLE, scan.title))
+                    }
+                })
                 addView(Button(context).apply { text = "Delete"; setOnClickListener { confirmDelete(scan, this) } })
             })
         }
     }
 
     private fun confirmDelete(scan: ScanStore.Scan, button: View) {
+        if (MergeJob.isRunning(scan.dir)) {
+            Toast.makeText(this, "This scan is being merged right now", Toast.LENGTH_SHORT).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setMessage("Delete the scan from ${scan.title}? This frees ${ScanStore.size(scan.bytes)} and can't be undone.")
             .setNegativeButton("Cancel", null)

@@ -26,7 +26,10 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.io.File
 import kotlin.concurrent.thread
+import kotlin.math.ceil
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 
 class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTextureListener {
     private lateinit var preview: TextureView
@@ -63,6 +66,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         map = MapView(this)
         detail = ImageView(this)
         val corner = (110 * dp).toInt()
+        val mapSize = (150 * dp).toInt()
         val frame = object : FrameLayout(this) {
             // The preview is 3:4, so the box has to be too or the picture would stretch.
             override fun onMeasure(w: Int, h: Int) {
@@ -72,7 +76,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         }.apply {
             addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(status, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
-            addView(map, FrameLayout.LayoutParams(corner, corner, Gravity.BOTTOM or Gravity.START))
+            addView(map, FrameLayout.LayoutParams(mapSize, mapSize, Gravity.BOTTOM or Gravity.START))
             addView(detail, FrameLayout.LayoutParams(corner, corner, Gravity.BOTTOM or Gravity.END))
         }
         info = TextView(this).apply {
@@ -146,8 +150,16 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             val advice = if (it < 12) ", back up a bit" else if (it > 19) ", closer for more detail" else ""
             "\nabout ${it.toInt()} cm$advice"
         } ?: ""
-        status.text = message + distance
+        status.text = message + distance + if (tooFar(x, y)) "\nToo far from the other shots. Move back" else ""
         map.move(x, y)
+    }
+
+    /** Shots that barely overlap the rest cannot add detail to them. */
+    private fun tooFar(x: Double, y: Double): Boolean {
+        if (shots.isEmpty()) return false
+        val cx = shots.map { it.first }.sorted()[shots.size / 2]
+        val cy = shots.map { it.second }.sorted()[shots.size / 2]
+        return hypot(x - cx, y - cy) > 10
     }
 
     override fun onShot(shots: List<Pair<Double, Double>>, detail: Bitmap) = runOnUiThread {
@@ -181,11 +193,26 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         map.show(shots)
     }
 
-    /** Small map of where shots were taken. The ring is where the phone is now. */
+    /**
+     * Map of the scanned area. Each shot adds the patch it covered, and the view zooms out to fit everything.
+     * The outlined box and ring show where the phone is now.
+     */
     class MapView(context: Context) : View(context) {
+        private companion object {
+            // Half the area one shot covers at 15 cm, in cm.
+            const val HALF_W = 8.1
+            const val HALF_H = 10.8
+        }
+
         private var shots: List<Pair<Double, Double>> = emptyList()
         private var nowX = 0.0
         private var nowY = 0.0
+        // What the map shows now: its center and pixels per cm. These glide towards their targets.
+        private var viewX = 0.0
+        private var viewY = 0.0
+        private var zoom = 0.0
+        private val patch = Paint().apply { color = 0x30ffb300 }
+        private val grid = Paint().apply { color = 0x30ffffff; strokeWidth = 1f }
         private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xffffb300.toInt() }
         private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -199,14 +226,30 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         fun move(nx: Double, ny: Double) { nowX = nx; nowY = ny; invalidate() }
 
         override fun onDraw(canvas: Canvas) {
-            val (ox, oy) = shots.firstOrNull() ?: (nowX to nowY)
-            var reach = 8.0
-            for ((sx, sy) in shots + (nowX to nowY)) reach = max(reach, max(Math.abs(sx - ox), Math.abs(sy - oy)))
-            val scale = width / 2 * 0.88 / reach
-            fun px(v: Double) = (width / 2 + (v - ox) * scale).toFloat()
-            fun py(v: Double) = (height / 2 - (v - oy) * scale).toFloat()
-            for ((sx, sy) in shots) canvas.drawCircle(px(sx), py(sy), width / 28f, dot)
-            canvas.drawCircle(px(nowX), py(nowY), width / 16f, ring)
+            val all = shots + (nowX to nowY)
+            val left = all.minOf { it.first } - HALF_W
+            val right = all.maxOf { it.first } + HALF_W
+            val bottom = all.minOf { it.second } - HALF_H
+            val top = all.maxOf { it.second } + HALF_H
+            val wantZoom = min(width / (right - left), height / (top - bottom)) * 0.94
+            val glide = if (zoom == 0.0) 1.0 else 0.2
+            zoom += (wantZoom - zoom) * glide
+            viewX += ((left + right) / 2 - viewX) * glide
+            viewY += ((bottom + top) / 2 - viewY) * glide
+
+            fun px(v: Double) = (width / 2 + (v - viewX) * zoom).toFloat()
+            fun py(v: Double) = (height / 2 - (v - viewY) * zoom).toFloat()
+            // Lines every 5 cm make the zooming easy to see.
+            val reach = max(width, height) / 2 / zoom
+            var g = ceil((viewX - reach) / 5) * 5
+            while (g < viewX + reach) { canvas.drawLine(px(g), 0f, px(g), height.toFloat(), grid); g += 5 }
+            g = ceil((viewY - reach) / 5) * 5
+            while (g < viewY + reach) { canvas.drawLine(0f, py(g), width.toFloat(), py(g), grid); g += 5 }
+            for ((sx, sy) in shots)
+                canvas.drawRect(px(sx - HALF_W), py(sy + HALF_H), px(sx + HALF_W), py(sy - HALF_H), patch)
+            for ((sx, sy) in shots) canvas.drawCircle(px(sx), py(sy), width / 40f, dot)
+            canvas.drawRect(px(nowX - HALF_W), py(nowY + HALF_H), px(nowX + HALF_W), py(nowY - HALF_H), ring)
+            canvas.drawCircle(px(nowX), py(nowY), width / 20f, ring)
         }
     }
 }

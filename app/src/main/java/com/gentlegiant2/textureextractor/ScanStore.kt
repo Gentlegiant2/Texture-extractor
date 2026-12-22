@@ -10,7 +10,9 @@ import java.util.Locale
 object ScanStore {
     private const val FORMAT = "yyyyMMdd-HHmmss"
 
-    class Scan(val dir: File, val title: String, val positions: Int, val bytes: Long)
+    class Scan(val dir: File, val title: String, val positions: Int, val bytes: Long) {
+        val merged get() = File(dir, MergeJob.MERGED).exists()
+    }
 
     private fun root(context: Context) = File(context.getExternalFilesDir(null) ?: context.filesDir, "scans")
 

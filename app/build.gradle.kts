@@ -15,6 +15,11 @@ android {
         targetSdk = 36
         versionCode = buildNumber
         versionName = "0.$buildNumber"
+        ndk { abiFilters += "arm64-v8a" }
+    }
+
+    externalNativeBuild {
+        cmake { path = file("src/main/cpp/CMakeLists.txt") }
     }
 
     signingConfigs {

@@ -1,0 +1,112 @@
+package com.gentlegiant2.textureextractor
+
+import android.graphics.Bitmap
+import android.os.SystemClock
+import org.json.JSONObject
+import java.io.File
+import kotlin.concurrent.thread
+
+class NativeMerger {
+    companion object { init { System.loadLibrary("merge") } }
+    external fun create(): Long
+    external fun destroy(handle: Long)
+    external fun progress(handle: Long): Int
+    external fun prepare(handle: Long, files: Array<String>, positions: IntArray, places: DoubleArray, focal: Double): String
+    external fun stats(handle: Long): DoubleArray
+    external fun render(handle: Long, merged: Boolean, bitmap: Bitmap): Boolean
+}
+
+/** Merges one scan at a time. It lives outside any screen, so leaving the result page does not lose the work. */
+object MergeJob {
+    const val MERGED = "merged.jpg"
+    const val SINGLE = "single.jpg"
+    private const val MAX_POSITIONS = 40
+
+    @Volatile private var dir: File? = null
+    @Volatile private var native: NativeMerger? = null
+    private var handle = 0L
+    private val errors = HashMap<String, String>()
+
+    fun isRunning(d: File) = dir == d
+    fun isBusy() = dir != null
+
+    /** The reason the last merge of this scan failed, if it did. */
+    @Synchronized fun error(d: File): String? = errors[d.path]
+
+    /** 0 to 100. */
+    @Synchronized fun progress(): Int = native?.let { it.progress(handle) / 10 } ?: 0
+
+    @Synchronized fun start(d: File): Boolean {
+        if (dir != null) return false
+        dir = d
+        errors.remove(d.path)
+        thread(name = "merge") {
+            val problem = try {
+                run(d)
+            } catch (e: OutOfMemoryError) {
+                "Not enough memory. Close other apps and try again"
+            } catch (e: Throwable) {
+                "Merge failed: ${e.message ?: e}"
+            }
+            synchronized(this) {
+                if (problem != null) errors[d.path] = problem
+                dir = null
+            }
+        }
+        return true
+    }
+
+    private fun run(d: File): String? {
+        val started = SystemClock.elapsedRealtime()
+        val files = ArrayList<String>()
+        val positions = ArrayList<Int>()
+        val places = ArrayList<Double>()
+        val lines = File(d, "shots.jsonl").readLines().filter { it.isNotBlank() }.take(MAX_POSITIONS)
+        for (line in lines) {
+            val o = JSONObject(line)
+            val frames = o.getJSONArray("frames")
+            for (i in 0 until frames.length()) {
+                val name = frames.getJSONObject(i).getString("file")
+                if (!name.contains("_lit")) continue
+                files += File(d, name).path
+                positions += o.getInt("position")
+                places += o.getDouble("x_cm")
+                places += o.getDouble("y_cm")
+                places += o.optDouble("distance_cm", 15.0)
+            }
+        }
+        val focal = JSONObject(File(d, "scan.json").readText()).optJSONArray("intrinsics")
+            ?.optDouble(0, 0.0)?.takeIf { it > 0 } ?: 2829.0
+
+        val merger = NativeMerger()
+        synchronized(this) { handle = merger.create(); native = merger }
+        try {
+            val error = merger.prepare(handle, files.toTypedArray(), positions.toIntArray(), places.toDoubleArray(), focal)
+            if (error.isNotEmpty()) return error
+            val s = merger.stats(handle)
+            val bitmap = Bitmap.createBitmap(s[3].toInt(), s[4].toInt(), Bitmap.Config.ARGB_8888)
+            val merged = File(d, "$MERGED.tmp")
+            val single = File(d, "$SINGLE.tmp")
+            try {
+                for ((file, isMerged) in listOf(merged to true, single to false)) {
+                    if (!merger.render(handle, isMerged, bitmap)) return "Could not draw the merged image"
+                    val ok = file.outputStream().buffered().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 97, it) }
+                    if (!ok) return "Could not save the merged image"
+                }
+                File(d, "merge.json").writeText(JSONObject()
+                    .put("positions", s[0].toInt()).put("positions_used", s[1].toInt()).put("frames_used", s[2].toInt())
+                    .put("width", s[3].toInt()).put("height", s[4].toInt()).put("scale", s[5])
+                    .put("seconds", (SystemClock.elapsedRealtime() - started) / 1000).toString())
+                // The merged image goes last, because its presence means the result is complete.
+                if (!single.renameTo(File(d, SINGLE)) || !merged.renameTo(File(d, MERGED))) return "Could not save the merged image"
+            } finally {
+                bitmap.recycle()
+                merged.delete()
+                single.delete()
+            }
+            return null
+        } finally {
+            synchronized(this) { native = null; merger.destroy(handle); handle = 0 }
+        }
+    }
+}

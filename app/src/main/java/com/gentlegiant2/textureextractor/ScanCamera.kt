@@ -1,0 +1,576 @@
+package com.gentlegiant2.textureextractor
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics as CC
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.DngCreator
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.media.ExifInterface
+import android.media.Image
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.util.Size
+import android.view.Surface
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.nio.ByteOrder
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.sqrt
+
+/**
+ * Runs the camera during a scan: watches for a steady pause, focuses, takes a RAW burst and saves the sharpest frames.
+ * All camera state lives on one handler thread. File work happens on the saver thread.
+ */
+class ScanCamera(
+    context: Context,
+    private val texture: SurfaceTexture,
+    private val dir: File,
+    /** Shots from earlier in this scan, if the app was left and reopened. */
+    earlier: List<Pair<Double, Double>>,
+    private val listener: Listener,
+) : SensorEventListener {
+
+    /** Called on background threads. */
+    interface Listener {
+        fun onStatus(message: String, distanceCm: Double?, x: Double, y: Double)
+        fun onShot(shots: List<Pair<Double, Double>>, detail: Bitmap)
+        fun onProblem(message: String)
+        fun onFatal(message: String)
+    }
+
+    companion object {
+        private const val LIT = 6
+        private const val DARK = 3
+        private const val KEEP = 3
+        private const val EXPOSURE_NS = 4_000_000L
+        private const val MIN_FREE_BYTES = 1_000_000_000L
+        fun previewSize(cc: CC) = pick(cc, SurfaceTexture::class.java, 1440)
+        private fun pick(cc: CC, type: Class<*>, target: Int): Size {
+            val sizes = cc.get(CC.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(type)
+            return best(sizes, target)
+        }
+        private fun best(sizes: Array<Size>, target: Int): Size {
+            val fourThree = sizes.filter { it.width * 3 == it.height * 4 }.ifEmpty { sizes.toList() }
+            return fourThree.minByOrNull { kotlin.math.abs(it.width - target) }!!
+        }
+    }
+
+    private enum class Phase { IDLE, FOCUSING, BURST, SAVING }
+
+    private class Frame(val image: Image, val result: TotalCaptureResult) {
+        val lit get() = result.request.tag == "lit"
+    }
+
+    private class Burst(val manual: Boolean, val x: Double, val y: Double, val distance: Double?) {
+        val images = HashMap<Long, Image>()
+        val results = ArrayList<TotalCaptureResult>()
+        var failed = 0
+        var spin = 0f
+    }
+
+    private val manager = context.getSystemService(CameraManager::class.java)
+    private val sensors = context.getSystemService(SensorManager::class.java)
+    private val id = "0"
+    private val cc = manager.getCameraCharacteristics(id)
+    private val mainLens: String? = findMainLens()
+    private val focalPx = cc.get(CC.LENS_INTRINSIC_CALIBRATION)?.get(0)?.toDouble()?.takeIf { it > 0 } ?: 2829.0
+    private val rawSize = cc.get(CC.SCALER_STREAM_CONFIGURATION_MAP)!!
+        .getOutputSizes(ImageFormat.RAW_SENSOR).maxByOrNull { it.width.toLong() * it.height }!!
+    private val smallSize = best(cc.get(CC.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(ImageFormat.YUV_420_888), 640)
+
+    private val thread = HandlerThread("scan-camera").apply { start() }
+    private val handler = Handler(thread.looper)
+    private val executor = Executor { r -> if (!handler.post(r)) r.run() } // Still runs after closing, so a late camera gets closed.
+    private val saver = Executors.newSingleThreadExecutor()
+    private val rawReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, LIT + DARK + 1)
+    private val smallReader = ImageReader.newInstance(smallSize.width, smallSize.height, ImageFormat.YUV_420_888, 3)
+
+    private var previewSurface: Surface? = null
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var closed = false
+    private var phase = Phase.IDLE
+    private var burst: Burst? = null
+    private var focusManual = false
+    private var focusDeadline = 0L
+    private var openedAt = 0L
+    private var pauseUntil = 0L
+
+    private val tracker = Tracker()
+    private val shots = ArrayList(earlier)
+    private var originX = earlier.lastOrNull()?.first ?: 0.0
+    private var originY = earlier.lastOrNull()?.second ?: 0.0
+    private var lastTrackX = 0.0
+    private var lastTrackY = 0.0
+    private var lostSinceShot = false
+    private var stirred = false
+    private var stillAt = 0L
+    private var shotHere = false
+    private var shotX = 0.0
+    private var shotY = 0.0
+
+    private var spin = 0f
+    private var steadySince = 0L
+    private var exposure = 0L
+    private var iso = 0
+    private val sharpness = ArrayList<Double>()
+
+    @Volatile var auto = true
+    @Volatile private var tapped = false
+
+    fun shootNow() { tapped = true }
+
+    private fun findMainLens(): String? {
+        val focal = cc.get(CC.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        return cc.physicalCameraIds.firstOrNull {
+            try {
+                val p = manager.getCameraCharacteristics(it)
+                p.get(CC.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() == focal &&
+                    p.get(CC.SENSOR_INFO_PHYSICAL_SIZE) == cc.get(CC.SENSOR_INFO_PHYSICAL_SIZE)
+            } catch (e: Exception) { false }
+        }
+    }
+
+    // ---- Opening and closing ----
+
+    @SuppressLint("MissingPermission")
+    fun open() {
+        sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+            sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+        }
+        rawReader.setOnImageAvailableListener({ onRaw(it) }, handler)
+        smallReader.setOnImageAvailableListener({ onSmall(it) }, handler)
+        try {
+            manager.openCamera(id, executor, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    if (closed) { camera.close(); return }
+                    device = camera
+                    guard { startSession(camera) }
+                }
+                override fun onDisconnected(camera: CameraDevice) {
+                    camera.close()
+                    if (!closed) listener.onFatal("Another app took the camera")
+                }
+                override fun onError(camera: CameraDevice, error: Int) {
+                    camera.close()
+                    if (!closed) listener.onFatal("Camera error $error")
+                }
+            })
+        } catch (e: Exception) {
+            listener.onFatal("Could not open the camera: ${e.message}")
+        }
+    }
+
+    fun close() {
+        sensors.unregisterListener(this)
+        handler.post {
+            closed = true
+            try { device?.close() } catch (_: Exception) { }
+            burst?.images?.values?.forEach { it.close() }
+            burst = null
+            smallReader.close()
+            // Frames still being written must outlive the camera, so the RAW reader closes last.
+            saver.execute { rawReader.close() }
+            saver.shutdown()
+            previewSurface?.release()
+            thread.quitSafely()
+        }
+    }
+
+    /** The camera can vanish between any two calls, so failures here must not crash the app. */
+    private fun guard(block: () -> Unit) {
+        try { block() } catch (e: Exception) { if (!closed) listener.onFatal("Camera stopped: ${e.message ?: e}") }
+    }
+
+    private fun startSession(camera: CameraDevice) {
+        val size = previewSize(cc)
+        texture.setDefaultBufferSize(size.width, size.height)
+        val preview = Surface(texture)
+        previewSurface = preview
+        val outputs = listOf(preview, smallReader.surface, rawReader.surface).map { OutputConfiguration(it) }
+        camera.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, executor,
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    if (closed) return
+                    session = s
+                    openedAt = SystemClock.elapsedRealtime()
+                    guard { s.setRepeatingRequest(previewRequest(null), previewCallback, handler) }
+                }
+                override fun onConfigureFailed(s: CameraCaptureSession) =
+                    listener.onFatal("The phone refused this camera setup")
+            }))
+    }
+
+    private fun previewRequest(trigger: Int?): CaptureRequest =
+        device!!.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            addTarget(previewSurface!!)
+            addTarget(smallReader.surface)
+            set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f)
+            set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+            trigger?.let { set(CaptureRequest.CONTROL_AF_TRIGGER, it) }
+        }.build()
+
+    // ---- Watching for a good moment ----
+
+    override fun onSensorChanged(e: SensorEvent) {
+        val v = sqrt(e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2])
+        spin = max(v, spin * 0.9f)
+        burst?.let { it.spin = max(it.spin, v) }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun onSmall(reader: ImageReader) {
+        val image = try { reader.acquireLatestImage() } catch (e: Exception) { null } ?: return
+        image.use {
+            if (closed) return
+            val plane = it.planes[0]
+            val sx = it.width / Tracker.W
+            val sy = it.height / Tracker.H
+            val row = ByteArray(it.width)
+            val luma = FloatArray(Tracker.W * Tracker.H)
+            for (y in 0 until Tracker.H * sy) {
+                plane.buffer.position(y * plane.rowStride)
+                plane.buffer.get(row, 0, it.width)
+                val o = y / sy * Tracker.W
+                for (x in 0 until Tracker.W * sx) luma[o + x / sx] += (row[x].toInt() and 0xff).toFloat()
+            }
+            for (i in luma.indices) luma[i] /= (sx * sy).toFloat()
+            tracker.update(luma)
+            if (!tracker.locked) lostSinceShot = true
+        }
+    }
+
+    private var distance: Double? = null
+
+    private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, q: CaptureRequest, r: TotalCaptureResult) {
+            if (!closed) guard { step(r) }
+        }
+    }
+
+    private fun step(r: TotalCaptureResult) {
+        val now = SystemClock.elapsedRealtime()
+        distance = r.get(CaptureResult.LENS_FOCUS_DISTANCE)?.takeIf { it > 0.05f }?.let { 100.0 / it }
+
+        // Sensor axes to screen axes: the sensor sits a quarter turn from the upright screen.
+        val cmPerPx = (distance ?: 15.0) / (focalPx / rawSize.width * Tracker.W)
+        originX += (tracker.y - lastTrackY) * cmPerPx
+        originY += (tracker.x - lastTrackX) * cmPerPx
+        lastTrackX = tracker.x
+        lastTrackY = tracker.y
+
+        val still = spin < 0.08f && tracker.speed * cmPerPx < 0.06
+        if (!still) steadySince = 0L else if (steadySince == 0L) steadySince = now
+        // A real move lasts longer than the buzz after a shot.
+        if (still) stillAt = now else if (now - stillAt > 250) stirred = true
+        val steady = steadySince != 0L && now - steadySince > 200
+        val step = 2.0 * (distance ?: 15.0) / 15.0
+        val moved = !shotHere || (lostSinceShot && stirred) || hypot(originX - shotX, originY - shotY) > step
+
+        val lens = r.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        val wrongLens = mainLens != null && lens != null && lens != mainLens
+        val message = when {
+            phase == Phase.FOCUSING -> "Focusing, hold still"
+            phase == Phase.BURST -> "Shooting, hold still"
+            wrongLens -> "Phone switched lens. Back up a little"
+            !moved -> "Move a little"
+            phase == Phase.SAVING -> "Saving"
+            !steady -> "Hold still"
+            else -> "Ready"
+        }
+        listener.onStatus(message, distance, originX, originY)
+
+        when (phase) {
+            Phase.IDLE -> {
+                val manual = tapped
+                val ae = r.get(CaptureResult.CONTROL_AE_STATE)
+                val exposed = ae == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
+                    ae == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED || now - openedAt > 3000
+                if (wrongLens || !exposed || now < pauseUntil) return
+                if (!manual && !(auto && steady && moved)) return
+                tapped = false
+                if (dirFreeBytes() < MIN_FREE_BYTES) {
+                    pauseUntil = now + 3000
+                    listener.onProblem("Less than 1 GB of storage left. Delete old scans first")
+                    return
+                }
+                phase = Phase.FOCUSING
+                focusManual = manual
+                focusDeadline = now + 1500
+                session!!.capture(previewRequest(CameraMetadata.CONTROL_AF_TRIGGER_START), null, handler)
+            }
+            Phase.FOCUSING -> {
+                val af = r.get(CaptureResult.CONTROL_AF_STATE)
+                val focused = af == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED
+                val late = now > focusDeadline
+                when {
+                    focused && (still || focusManual) -> shoot(r)
+                    late && focusManual -> shoot(r)
+                    late -> {
+                        releaseFocus()
+                        phase = Phase.IDLE
+                        pauseUntil = now + 500
+                        if (!focused) listener.onProblem("Could not focus. Try a bit farther away")
+                    }
+                }
+            }
+            else -> {}
+        }
+    }
+
+    private fun dirFreeBytes(): Long = generateSequence(dir) { it.parentFile }.first { it.exists() }.usableSpace
+
+    private fun releaseFocus() {
+        session!!.capture(previewRequest(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL), null, handler)
+    }
+
+    // ---- Shooting ----
+
+    private fun lockExposure(r: TotalCaptureResult) {
+        val total = (r.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 10_000_000L).toDouble() *
+            (r.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100)
+        val isoRange = cc.get(CC.SENSOR_INFO_SENSITIVITY_RANGE)!!
+        val timeRange = cc.get(CC.SENSOR_INFO_EXPOSURE_TIME_RANGE)!!
+        var time = EXPOSURE_NS.toDouble()
+        // Prefer a short exposure. Lengthen it only when the ISO would get very noisy, shorten it in bright light.
+        if (total / time > 1600) time = (total / 1600).coerceAtMost(10_000_000.0)
+        if (total / time < isoRange.lower) time = total / isoRange.lower
+        exposure = timeRange.clamp(time.toLong())
+        iso = isoRange.clamp((total / exposure).toInt())
+    }
+
+    private fun shoot(r: TotalCaptureResult) {
+        if (exposure == 0L) lockExposure(r)
+        val b = Burst(focusManual, originX, originY, distance)
+        burst = b
+        phase = Phase.BURST
+
+        fun raw(tag: String, flash: Int) = device!!.createCaptureRequest(CameraDevice.TEMPLATE_MANUAL).apply {
+            addTarget(rawReader.surface)
+            setTag(tag)
+            set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+            set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+            set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            // Same focus mode as the preview, so the focus lock carries over.
+            set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f)
+            set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
+            set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+            set(CaptureRequest.FLASH_MODE, flash)
+            set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+        }.build()
+
+        val lit = raw("lit", CameraMetadata.FLASH_MODE_TORCH)
+        val dark = raw("dark", CameraMetadata.FLASH_MODE_OFF)
+        session!!.captureBurst(List(LIT) { lit } + List(DARK) { dark }, object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(s: CameraCaptureSession, q: CaptureRequest, res: TotalCaptureResult) {
+                b.results += res
+                finishIfComplete(b)
+            }
+            override fun onCaptureFailed(s: CameraCaptureSession, q: CaptureRequest, f: CaptureFailure) {
+                b.failed++
+                finishIfComplete(b)
+            }
+        }, handler)
+        handler.postDelayed({ if (!closed && burst === b) finish(b) }, 3000)
+    }
+
+    private fun onRaw(reader: ImageReader) {
+        val image = try { reader.acquireNextImage() } catch (e: Exception) { null } ?: return
+        val b = burst
+        if (closed || b == null) { image.close(); return }
+        b.images[image.timestamp] = image
+        finishIfComplete(b)
+    }
+
+    private fun finishIfComplete(b: Burst) {
+        if (burst === b && b.results.size + b.failed >= LIT + DARK && b.images.size + b.failed >= LIT + DARK) finish(b)
+    }
+
+    private fun finish(b: Burst) {
+        burst = null
+        phase = Phase.SAVING
+        guard { releaseFocus() }
+        val frames = b.results.mapNotNull { r ->
+            r.get(CaptureResult.SENSOR_TIMESTAMP)?.let { b.images.remove(it) }?.let { Frame(it, r) }
+        }
+        b.images.values.forEach { it.close() }
+        val number = shots.size + 1
+        val typical = sharpness.sorted().let { if (it.size >= 3) it[it.size / 2] else null }
+        val lens = JSONObject()
+        if (number == 1) describeScan(lens)
+        saver.execute {
+            val outcome = try {
+                save(b, frames, number, typical, if (number == 1) lens else null)
+            } catch (e: Exception) {
+                // Leave no half-written position behind.
+                dir.listFiles { f -> f.name.startsWith("p%03d_".format(number)) }?.forEach { it.delete() }
+                Outcome(problem = "Could not save: ${e.message ?: e}")
+            } finally {
+                frames.forEach { it.image.close() }
+            }
+            handler.post { if (!closed) done(b, outcome) }
+        }
+    }
+
+    private class Outcome(val problem: String? = null, val sharpness: Double = 0.0, val clipped: Double = 0.0,
+                          val detail: Bitmap? = null)
+
+    private fun done(b: Burst, o: Outcome) {
+        phase = Phase.IDLE
+        pauseUntil = SystemClock.elapsedRealtime() + 300
+        if (o.problem != null) { listener.onProblem(o.problem); return }
+        sharpness += o.sharpness
+        shots += b.x to b.y
+        shotHere = true
+        shotX = b.x
+        shotY = b.y
+        lostSinceShot = false
+        stirred = false
+        // Too much pure white loses detail, so darken the shots that follow.
+        if (o.clipped > 0.02) iso = cc.get(CC.SENSOR_INFO_SENSITIVITY_RANGE)!!.clamp(iso / 2)
+        listener.onShot(ArrayList(shots), o.detail!!)
+    }
+
+    // ---- Checking and saving (saver thread) ----
+
+    private class Look(val brightness: Double, val clipped: Double, val sharpness: Double)
+
+    private fun save(b: Burst, frames: List<Frame>, number: Int, typical: Double?, lens: JSONObject?): Outcome {
+        val lit = frames.filter { it.lit }.map { it to look(it.image) }.sortedByDescending { it.second.sharpness }
+        if (lit.isEmpty()) return Outcome(problem = "The camera dropped that shot. Try again")
+        val best = lit.first().second
+        val blur = b.spin * exposure / 1e9 * focalPx
+        if (!b.manual && (blur > 2 || (typical != null && best.sharpness < typical * 0.3))) {
+            return Outcome(problem = "Too blurry, skipped. Hold still, or tap to force a shot")
+        }
+
+        if (!dir.exists() && !dir.mkdirs()) return Outcome(problem = "Could not create the scan folder")
+        lens?.let { File(dir, "scan.json").writeText(it.toString(2)) }
+        val files = JSONArray()
+        lit.take(KEEP).forEachIndexed { i, (f, look) -> files.put(write(f, look, "p%03d_lit%d.dng".format(number, i + 1))) }
+        // The last flash-off frame shows the room light alone, which the normals step can subtract.
+        frames.lastOrNull { !it.lit && it.result.get(CaptureResult.FLASH_STATE) != CameraMetadata.FLASH_STATE_FIRED }?.let {
+            val look = look(it.image)
+            if (look.brightness > best.brightness * 0.02) files.put(write(it, look, "p%03d_dark.dng".format(number)))
+        }
+        File(dir, "shots.jsonl").appendText(JSONObject()
+            .put("position", number).put("x_cm", b.x).put("y_cm", b.y)
+            .put("distance_cm", b.distance ?: JSONObject.NULL)
+            .put("blur_px", blur).put("manual", b.manual).put("frames", files).toString() + "\n")
+        return Outcome(sharpness = best.sharpness, clipped = best.clipped, detail = detail(lit.first().first.image))
+    }
+
+    private fun write(f: Frame, look: Look, name: String): JSONObject {
+        DngCreator(cc, f.result).use { dng ->
+            dng.setOrientation(ExifInterface.ORIENTATION_ROTATE_90)
+            File(dir, name).outputStream().buffered(1 shl 20).use { dng.writeImage(it, f.image) }
+        }
+        val r = f.result
+        return JSONObject().put("file", name)
+            .put("timestamp_ns", r.get(CaptureResult.SENSOR_TIMESTAMP))
+            .put("exposure_ns", r.get(CaptureResult.SENSOR_EXPOSURE_TIME))
+            .put("iso", r.get(CaptureResult.SENSOR_SENSITIVITY))
+            .put("focus_diopters", r.get(CaptureResult.LENS_FOCUS_DISTANCE)?.toDouble())
+            .put("flash_state", r.get(CaptureResult.FLASH_STATE))
+            .put("brightness", look.brightness).put("clipped", look.clipped).put("sharpness", look.sharpness)
+    }
+
+    private fun describeScan(o: JSONObject) {
+        fun floats(v: FloatArray?) = JSONArray().also { a -> v?.forEach { a.put(it.toDouble()) } }
+        o.put("camera", id).put("lens", mainLens ?: JSONObject.NULL)
+            .put("width", rawSize.width).put("height", rawSize.height)
+            .put("intrinsics", floats(cc.get(CC.LENS_INTRINSIC_CALIBRATION)))
+            .put("distortion", floats(cc.get(CC.LENS_DISTORTION)))
+            .put("white_level", cc.get(CC.SENSOR_INFO_WHITE_LEVEL))
+            .put("color_filter", cc.get(CC.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT))
+            .put("sensor_orientation", cc.get(CC.SENSOR_ORIENTATION))
+    }
+
+    private val white = (cc.get(CC.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toDouble()
+    private val black = cc.get(CC.SENSOR_BLACK_LEVEL_PATTERN)?.let {
+        (it.getOffsetForIndex(0, 0) + it.getOffsetForIndex(1, 0) + it.getOffsetForIndex(0, 1) + it.getOffsetForIndex(1, 1)) / 4.0
+    } ?: 0.0
+
+    /** Copies a centered square out of a RAW image. */
+    private fun crop(image: Image, size: Int): ShortArray {
+        val plane = image.planes[0]
+        val data = plane.buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val x0 = (image.width - size) / 4 * 2
+        val y0 = (image.height - size) / 4 * 2
+        val out = ShortArray(size * size)
+        for (y in 0 until size) {
+            data.position((y0 + y) * (plane.rowStride / 2) + x0)
+            data.get(out, y * size, size)
+        }
+        return out
+    }
+
+    private fun look(image: Image): Look {
+        val n = 1024
+        val c = crop(image, n)
+        var sum = 0.0
+        var edges = 0.0
+        var clipped = 0
+        val limit = white * 0.98
+        for (y in 0 until n - 2) for (x in 0 until n - 2) {
+            val i = y * n + x
+            val v = c[i].toInt() and 0xffff
+            // Pixels two apart share the same color filter.
+            val dx = (c[i + 2].toInt() and 0xffff) - v
+            val dy = (c[i + 2 * n].toInt() and 0xffff) - v
+            sum += v
+            edges += (dx * dx + dy * dy).toDouble()
+            if (v >= limit) clipped++
+        }
+        val count = (n - 2).toDouble() * (n - 2)
+        val mean = max(sum / count - black, 1.0)
+        return Look(mean / (white - black), clipped / count, edges / count / (mean * mean))
+    }
+
+    /** A gray, contrast-stretched close-up of the middle, so the user can judge sharpness. */
+    private fun detail(image: Image): Bitmap {
+        val n = 480
+        val half = n / 2
+        val c = crop(image, n)
+        val gray = IntArray(half * half) { k ->
+            val i = k / half * 2 * n + k % half * 2
+            (c[i].toInt() and 0xffff) + (c[i + 1].toInt() and 0xffff) + (c[i + n].toInt() and 0xffff) + (c[i + n + 1].toInt() and 0xffff)
+        }
+        val sorted = gray.sortedArray()
+        val lo = sorted[sorted.size / 100]
+        val hi = max(sorted[sorted.size * 99 / 100], lo + 1)
+        val pixels = IntArray(half * half)
+        for (y in 0 until half) for (x in 0 until half) {
+            val v = ((gray[y * half + x] - lo) * 255 / (hi - lo)).coerceIn(0, 255)
+            // Turn it upright: sensor (x, y) lands at screen (half - 1 - y, x).
+            pixels[x * half + half - 1 - y] = (0xff shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        return Bitmap.createBitmap(pixels, half, half, Bitmap.Config.ARGB_8888)
+    }
+}

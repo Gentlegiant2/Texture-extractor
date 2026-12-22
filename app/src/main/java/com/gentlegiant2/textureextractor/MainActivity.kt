@@ -1,96 +1,82 @@
 package com.gentlegiant2.textureextractor
 
-import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Typeface
+import android.graphics.BitmapFactory
 import android.os.Bundle
-import android.view.WindowManager
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.io.File
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
-    private lateinit var output: TextView
-    private lateinit var runButton: Button
-    private lateinit var shareButton: Button
+    private lateinit var list: LinearLayout
+    private var pad = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val pad = (16 * resources.displayMetrics.density).toInt()
-
-        runButton = Button(this).apply {
-            text = "Run camera check"
-            setOnClickListener { start() }
-        }
-        shareButton = Button(this).apply {
-            text = "Share report"
-            isEnabled = false
-            setOnClickListener { share() }
-        }
-        output = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setTextIsSelectable(true)
-            text = "Texture Extractor ${version()}\n\n" +
-                "Hold the phone about 15 cm above a textured surface, in normal room light, " +
-                "then tap Run camera check. The flash will turn on. Keep still until it says Done.\n\n" +
-                "No photos are saved."
-        }
+        pad = (16 * resources.displayMetrics.density).toInt()
+        list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
-            addView(runButton)
-            addView(shareButton)
-            addView(ScrollView(context).apply { addView(output) },
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(label("Texture Extractor $version", 22f))
+            addView(Button(context).apply {
+                text = "New scan"
+                setOnClickListener { startActivity(Intent(context, ScanActivity::class.java)) }
+            })
+            addView(ScrollView(context).apply { addView(list) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(Button(context).apply {
+                text = "Camera check"
+                setOnClickListener { startActivity(Intent(context, CheckActivity::class.java)) }
+            })
         }
         setContentView(LinearLayout(this).apply {
             fitsSystemWindows = true
-            addView(content, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT))
+            addView(content, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         })
     }
 
-    private fun version() = packageManager.getPackageInfo(packageName, 0).versionName
+    override fun onResume() { super.onResume(); refresh() }
 
-    private fun start() {
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
-            return
-        }
-        runButton.isEnabled = false
-        shareButton.isEnabled = false
-        output.text = "Texture Extractor ${version()}\n"
-        thread {
-            val log: (String) -> Unit = { line -> runOnUiThread { output.append(line + "\n") } }
-            try {
-                CameraCheck(applicationContext, log).run()
-                log("\nDone. Tap Share report.")
-            } catch (e: Exception) {
-                log("\nStopped: $e")
-            }
-            runOnUiThread {
-                runButton.isEnabled = true
-                shareButton.isEnabled = true
-            }
+    private fun label(value: String, size: Float) = TextView(this).apply { text = value; textSize = size }
+
+    private fun refresh() = thread {
+        val scans = ScanStore.list(this).map { it to BitmapFactory.decodeFile(File(it.dir, "thumb.jpg").path) }
+        runOnUiThread {
+            list.removeAllViews()
+            val total = scans.sumOf { it.first.bytes }
+            list.addView(label(
+                if (scans.isEmpty()) "No scans yet" else "Saved scans, ${ScanStore.size(total)} in total", 16f
+            ).apply { setPadding(0, pad, 0, pad) })
+            for ((scan, thumb) in scans) list.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, pad / 2, 0, pad / 2)
+                addView(ImageView(context).apply { setImageBitmap(thumb) }, LinearLayout.LayoutParams(pad * 4, pad * 5))
+                addView(label("${scan.title}\n${scan.positions} shots, ${ScanStore.size(scan.bytes)}", 16f)
+                    .apply { setPadding(pad, 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(Button(context).apply { text = "Delete"; setOnClickListener { confirmDelete(scan, this) } })
+            })
         }
     }
 
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(code, permissions, results)
-        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) start()
-        else output.text = "Camera access is needed for the check. If Android no longer asks, " +
-            "allow it in Settings > Apps > Texture Extractor > Permissions."
-    }
-
-    private fun share() {
-        val send = Intent(Intent.ACTION_SEND).setType("text/plain")
-            .putExtra(Intent.EXTRA_TEXT, output.text.toString())
-        startActivity(Intent.createChooser(send, "Share report"))
+    private fun confirmDelete(scan: ScanStore.Scan, button: View) {
+        AlertDialog.Builder(this)
+            .setMessage("Delete the scan from ${scan.title}? This frees ${ScanStore.size(scan.bytes)} and can't be undone.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete") { _, _ ->
+                button.isEnabled = false
+                thread { scan.dir.deleteRecursively(); refresh() }
+            }
+            .show()
     }
 }

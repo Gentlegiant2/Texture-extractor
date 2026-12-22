@@ -26,6 +26,8 @@ class ScanResult(val dir: File) {
     val guessed = o.optBoolean("maps_guessed")
     val roughness = o.getDouble("roughness")
     val roughnessMeasured = o.getDouble("roughness_measured")
+    /** Sweep frames that helped, 0 if there was no sweep or none could be placed. */
+    val sweepUsed = o.optInt("sweep_used")
     val whiteFromFlash = o.optBoolean("white_from_flash")
     val positions = o.getInt("positions")
     val positionsUsed = o.getInt("positions_used")
@@ -50,7 +52,8 @@ class ScanResult(val dir: File) {
         f.channel.map(FileChannel.MapMode.READ_ONLY, 0, f.length()).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
     }
 
-    /** Heights as an ordinary gray picture, for looking at. The darkest and lightest parts of the area set the range. */
+    /** Heights as an ordinary gray picture, for looking at. The darkest and lightest parts of the area set the range, but
+     *  never less than 0.3 mm, or the tiny errors of a flat surface would look like hills. */
     fun heightPicture(area: Rect): Bitmap {
         val h = heights()
         val seen = IntArray(65536)
@@ -60,8 +63,11 @@ class ScanResult(val dir: File) {
             count++
         }
         fun at(part: Double): Int { var n = 0; for (i in seen.indices) { n += seen[i]; if (n > part * count) return i }; return 65535 }
-        val low = at(0.002)
-        val high = max(low + 1, at(0.998))
+        val least = (0.3 / max(heightRangeMm, 0.01) * 65535).toInt()
+        val a = at(0.002)
+        val b0 = at(0.998)
+        val low = if (b0 - a < least) (a + b0 - least) / 2 else a
+        val high = max(low + 1, if (b0 - a < least) low + least else b0)
         val b = Bitmap.createBitmap(mapWidth, mapHeight, Bitmap.Config.ARGB_8888)
         val row = IntArray(mapWidth)
         for (y in 0 until mapHeight) {

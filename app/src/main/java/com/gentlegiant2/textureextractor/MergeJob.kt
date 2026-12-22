@@ -15,6 +15,8 @@ class NativeMerger {
     external fun destroy(handle: Long)
     external fun progress(handle: Long): Int
     external fun prepare(handle: Long, files: Array<String>, positions: IntArray, places: DoubleArray, optics: DoubleArray): String
+    /** Adds the flash-off photos and the shine sweep. Call it before prepare. See jni.cpp for what the numbers mean. */
+    external fun extras(handle: Long, darks: Array<String>, darkNumbers: DoubleArray, sweep: String, sizes: IntArray, sweepNumbers: DoubleArray, exposures: DoubleArray)
     external fun stats(handle: Long): DoubleArray
     external fun maps(handle: Long, normal: Bitmap, height: ByteBuffer, rough: ByteBuffer): Boolean
     external fun render(handle: Long, merged: Boolean, bitmap: Bitmap): Boolean
@@ -30,7 +32,7 @@ object MergeJob {
     const val HEIGHT = "height.r16"
     private const val MAX_POSITIONS = 40
     /** Raise this when merging improves, so older results are redone when opened. */
-    private const val ENGINE = 4
+    private const val ENGINE = 5
 
     @Volatile private var dir: File? = null
     @Volatile private var native: NativeMerger? = null
@@ -75,13 +77,24 @@ object MergeJob {
         val files = ArrayList<String>()
         val positions = ArrayList<Int>()
         val places = ArrayList<Double>()
+        val exposures = ArrayList<Double>()
+        val darks = ArrayList<String>()
+        val darkNumbers = ArrayList<Double>()
+        fun light(f: JSONObject) = f.optDouble("exposure_ns", 0.0) * f.optDouble("iso", 0.0) / 1e6
         val lines = File(d, "shots.jsonl").readLines().filter { it.isNotBlank() }.take(MAX_POSITIONS)
         for (line in lines) {
             val o = JSONObject(line)
             val frames = o.getJSONArray("frames")
             for (i in 0 until frames.length()) {
-                val name = frames.getJSONObject(i).getString("file")
+                val frame = frames.getJSONObject(i)
+                val name = frame.getString("file")
+                if (name.contains("_dark")) {
+                    darks += File(d, name).path
+                    darkNumbers += o.getInt("position").toDouble()
+                    darkNumbers += light(frame)
+                }
                 if (!name.contains("_lit")) continue
+                exposures += light(frame)
                 files += File(d, name).path
                 positions += o.getInt("position")
                 places += o.getDouble("x_cm")
@@ -95,9 +108,26 @@ object MergeJob {
         val optics = doubleArrayOf(at("intrinsics", 0).takeIf { it > 0 } ?: 2829.0, at("intrinsics", 2), at("intrinsics", 3)) +
             DoubleArray(5) { at("distortion", it) }
 
+        // Each sweep frame's number in the file, its place and its exposure.
+        val sweepNumbers = ArrayList<Double>()
+        var sizes = intArrayOf(0, 0, 0)
+        val format = File(d, Sweep.FORMAT)
+        if (format.exists()) {
+            val f = JSONObject(format.readText())
+            val green = f.getInt("green_width") * f.getInt("green_height")
+            val bytes = green + 2 * f.getInt("color_width") * f.getInt("color_height")
+            sizes = intArrayOf(f.getInt("green_width"), f.getInt("green_height"), bytes)
+            val whole = File(d, Sweep.FRAMES).length() / bytes
+            File(d, Sweep.DETAILS).readLines().filter { it.isNotBlank() }.forEachIndexed { i, line ->
+                val o = JSONObject(line)
+                if (i < whole) sweepNumbers += listOf(i.toDouble(), o.getDouble("x_cm"), o.getDouble("y_cm"), light(o))
+            }
+        }
+
         val merger = NativeMerger()
         synchronized(this) { handle = merger.create(); native = merger }
         try {
+            merger.extras(handle, darks.toTypedArray(), darkNumbers.toDoubleArray(), File(d, Sweep.FRAMES).path, sizes, sweepNumbers.toDoubleArray(), exposures.toDoubleArray())
             val error = merger.prepare(handle, files.toTypedArray(), positions.toIntArray(), places.toDoubleArray(), optics)
             if (error.isNotEmpty()) return error
             val s = merger.stats(handle)
@@ -137,7 +167,7 @@ object MergeJob {
                     .put("crop", JSONArray(s.slice(7..10).map { it.toInt() }))
                     .put("map_width", mapW).put("map_height", mapH)
                     .put("height_range_mm", s[13]).put("maps_guessed", s[14] > 0).put("mm_per_map_pixel", s[15])
-                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("engine", ENGINE)
+                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("sweep_used", s[19].toInt()).put("engine", ENGINE)
                     .put("seconds", (SystemClock.elapsedRealtime() - started) / 1000).toString())
                 // The merged image goes last, because its presence means the result is complete.
                 if (!single.renameTo(File(d, SINGLE)) || !merged.renameTo(File(d, MERGED))) return "Could not save the merged image"

@@ -185,15 +185,17 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             val advice = if (it < mode.nearest) ", back up a bit" else if (it > mode.farthest) ", closer for more detail" else ""
             (if (mode == ScanMode.CLOSE) "\nabout %.1f cm".format(it) else "\nabout ${it.toInt()} cm") + advice
         } ?: ""
-        status.text = message + distance + if (!sweeping && tooFar(x, y)) "\nToo far from your last area. Move back a little" else ""
+        status.text = message + distance + when {
+            sweeping || shots.isEmpty() -> ""
+            nearest(x, y) > mode.reach -> "\nToo far from your last area. Move back a little"
+            nearest(x, y) > mode.spacing -> "\nA big step. Smaller ones give more detail"
+            else -> ""
+        }
         map.move(x, y)
     }
 
-    /** A shot has to overlap a neighbour by about half, or it cannot be joined on. */
-    private fun tooFar(x: Double, y: Double): Boolean {
-        if (shots.isEmpty()) return false
-        return shots.minOf { hypot(x - it.first, y - it.second) } > mode.reach
-    }
+    /** Distance to the closest shot. It has to overlap by about half, or a new one cannot be joined on. */
+    private fun nearest(x: Double, y: Double) = shots.minOf { hypot(x - it.first, y - it.second) }
 
     override fun onShot(shots: List<Pair<Double, Double>>, detail: Bitmap) = runOnUiThread {
         getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
@@ -228,7 +230,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
                 "Fill the map with blue, then end the sweep"
             return
         }
-        val c = Coverage(shots, mode.step)
+        val c = Coverage(shots, mode.step, mode.spacing)
         info.text = "${mode.title}, ${mode.distance.toInt()} cm away: ${shots.size} shots (about ${Coverage.RECOMMENDED} recommended)\n" +
             "Normals: ${c.normals}    Resolution: ${c.resolution}\n${c.hint}\n\n" +
             if (sweepFrames > 0) "Sweep saved: $sweepFrames frames, ${map.painted()}% of the area" else "Tap the picture to shoot by hand"

@@ -5,16 +5,53 @@
 #include <exception>
 #include <jni.h>
 
-static Merger* get(jlong h) { return reinterpret_cast<Merger*>(h); }
+// Everything about one merge that Kotlin holds on to.
+struct Job { Merger merger; SweepFile sweep; std::vector<double> exposures; };
+static Job* job(jlong h) { return reinterpret_cast<Job*>(h); }
+static Merger* get(jlong h) { return &job(h)->merger; }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_gentlegiant2_textureextractor_NativeMerger_create(JNIEnv*, jobject) { return reinterpret_cast<jlong>(new Merger); }
+Java_com_gentlegiant2_textureextractor_NativeMerger_create(JNIEnv*, jobject) { return reinterpret_cast<jlong>(new Job); }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_gentlegiant2_textureextractor_NativeMerger_destroy(JNIEnv*, jobject, jlong h) { delete get(h); }
+Java_com_gentlegiant2_textureextractor_NativeMerger_destroy(JNIEnv*, jobject, jlong h) { delete job(h); }
 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_gentlegiant2_textureextractor_NativeMerger_progress(JNIEnv*, jobject, jlong h) { return get(h)->progress; }
+
+static std::string text(JNIEnv* env, jstring s) {
+    const char* c = env->GetStringUTFChars(s, nullptr);
+    std::string o = c ? c : "";
+    if (c) env->ReleaseStringUTFChars(s, c);
+    return o;
+}
+
+static std::vector<double> numbers(JNIEnv* env, jdoubleArray a) {
+    std::vector<double> v(env->GetArrayLength(a));
+    env->GetDoubleArrayRegion(a, 0, (jsize)v.size(), v.data());
+    return v;
+}
+
+// darkNumbers: position and exposure of each flash-off photo. sizes: green width, green height and bytes of a sweep frame.
+// sweepNumbers: index, right, up and exposure of each sweep frame. exposures: one for each file given to prepare.
+extern "C" JNIEXPORT void JNICALL
+Java_com_gentlegiant2_textureextractor_NativeMerger_extras(JNIEnv* env, jobject, jlong h, jobjectArray darks, jdoubleArray darkNumbers,
+                                                           jstring sweep, jintArray sizes, jdoubleArray sweepNumbers, jdoubleArray exposures) {
+    SweepFile& s = job(h)->sweep;
+    jint z[3] = {};
+    env->GetIntArrayRegion(sizes, 0, 3, z);
+    const auto d = numbers(env, darkNumbers), f = numbers(env, sweepNumbers);
+    if (env->ExceptionCheck()) return;
+    s.file = text(env, sweep);
+    s.width = z[0]; s.height = z[1]; s.bytes = (size_t)z[2];
+    for (jsize i = 0; i < env->GetArrayLength(darks) && 2 * (size_t)i + 1 < d.size(); i++) {
+        auto name = (jstring)env->GetObjectArrayElement(darks, i);
+        s.darks.push_back({text(env, name), (int)d[2 * i], d[2 * i + 1]});
+        env->DeleteLocalRef(name);
+    }
+    for (size_t i = 0; i + 3 < f.size(); i += 4) s.frames.push_back({(size_t)f[i], f[i + 1], f[i + 2], f[i + 3]});
+    job(h)->exposures = numbers(env, exposures);
+}
 
 // places holds right, up and distance for each file.
 extern "C" JNIEXPORT jstring JNICALL
@@ -35,24 +72,25 @@ Java_com_gentlegiant2_textureextractor_NativeMerger_prepare(JNIEnv* env, jobject
     for (jsize i = 0; i < n; i++) {
         auto s = (jstring)env->GetObjectArrayElement(files, i);
         const char* c = env->GetStringUTFChars(s, nullptr);
-        shots.push_back({c, pos[i], xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]});
+        const auto& e = job(h)->exposures;
+        shots.push_back({c, pos[i], xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2], (size_t)i < e.size() ? e[i] : 0});
         env->ReleaseStringUTFChars(s, c);
         env->DeleteLocalRef(s);
     }
     std::string error;
-    try { error = get(h)->prepare(shots, lens); } catch (const std::exception& e) { error = std::string("Merge failed: ") + e.what(); }
+    try { error = get(h)->prepare(shots, lens, job(h)->sweep); } catch (const std::exception& e) { error = std::string("Merge failed: ") + e.what(); }
     return env->NewStringUTF(error.c_str());
 }
 
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_gentlegiant2_textureextractor_NativeMerger_stats(JNIEnv* env, jobject, jlong h) {
     const MergeStats& s = get(h)->stats();
-    const jdouble v[19] = {(double)s.positions, (double)s.positionsUsed, (double)s.framesUsed, (double)s.width, (double)s.height, s.scale, s.whiteFromFlash ? 1.0 : 0.0,
+    const jdouble v[20] = {(double)s.positions, (double)s.positionsUsed, (double)s.framesUsed, (double)s.width, (double)s.height, s.scale, s.whiteFromFlash ? 1.0 : 0.0,
         (double)s.crop[0], (double)s.crop[1], (double)s.crop[2], (double)s.crop[3], (double)s.mapWidth, (double)s.mapHeight,
         s.heightRange, s.mapsGuessed ? 1.0 : 0.0, s.mmPerMapPixel,
-        s.roughness, s.roughnessMeasured, s.lensCorrected ? 1.0 : 0.0};
-    jdoubleArray a = env->NewDoubleArray(19);
-    if (a) env->SetDoubleArrayRegion(a, 0, 19, v);
+        s.roughness, s.roughnessMeasured, s.lensCorrected ? 1.0 : 0.0, (double)s.sweepUsed};
+    jdoubleArray a = env->NewDoubleArray(20);
+    if (a) env->SetDoubleArrayRegion(a, 0, 20, v);
     return a;
 }
 

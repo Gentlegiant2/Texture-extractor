@@ -19,7 +19,7 @@ textures with normal and height maps. Target phone: Galaxy S26 Ultra.
 
 ## Roadmap
 Camera check (done) -> guided capture (done) -> merge of the whole area (done) -> normals, height, smart crop, 3D viewer (done) -> roughness, close-up mode, lens correction (0.7) -> shine sweep capture and test data export (0.8) ->
-roughness from the sweep, flat floors stay flat, no steps at shot edges, sharper color (0.9) -> seamless tiling
+roughness and relief from the sweep, room light and glare removed, flat stays flat, sharper color (0.9) -> seamless tiling
 
 ## Merge (app/src/main/cpp)
 `merge.cpp` is plain C++ with no Android code, so it can be compiled and tested on a computer.
@@ -59,7 +59,24 @@ patches. The simulations are too clean, so tune on exported real scans.
 
 ## Shine sweep (Sweep.kt, sweepStep in ScanCamera.kt, shrink.h)
 Optional, after at least 3 photos. While the phone moves, dark short RAW frames are taken every 0.45 brush widths, averaged
-down (green 1020x765, red and blue 510x382) and stored as `255*sqrt(level)`, 255 = blown out. The merge does not use them yet.
+down (green 1020x765, red and blue 510x382) and stored as `255*sqrt(level)`, 255 = blown out.
+
+## Relief and roughness from the sweep (measureFromSweep in merge.cpp, 0.9)
+Runs after `measureRelief` when at least 15 sweep frames found their place. Grid: 2 x 2 canvas half pixels. Uses green only.
+- `separate`: light = room (from the flash-off photos) + flash beam (both fixed in the picture) x falloff, one level per frame,
+  and glare. The glare spot gives the flash's place and corrects each frame's tilt. Pose tilt from homographies alone is too rough.
+- `colorAndGlare`: even-lit color, then glare per angle ring averaged over about 9 pixels and compared with the surface's own
+  typical glare. Spots without data get the typical value. Single pixels say nothing: each spot sees glare about once per sweep.
+- `fineRelief`: slopes from detail against its own surroundings, so light errors and frame edges cannot make hills or steps. The
+  sweep also tells how much of the photo relief is true (`share`: about 0.9 on matte stone, about 0 on glossy paint). Sharp color
+  edges slide with parallax exactly like slopes do, which averaging never removes, hence the fixed doubt there.
+- `broadShape`: parallax with the leftover lens error solved as a pattern fixed in the picture. A gentle bend over the whole scan
+  cannot be told from lens error and is removed. Only what two halves of the frames agree on is kept.
+- `cleanColor`: photos lose their vote where they glare, and glare left over is subtracted.
+Built with `-DMERGE_LOG`, the environment variable `SHINE=1` prints the measurements.
+First real scan (glossy white door): height range 3.5 mm -> 0.26 mm, flash spots and lamp reflections gone from the color.
+Simulated with room light and sweep, relief fine/mid/broad: matte 0.92/0.97/0.94, rough 0.30 0.68/0.88/0.91 (photos alone
+0.66/0.84/0.69). Weak spots: bumpy glossy surfaces read too rough (0.30 reads 0.55), relief is 0.4-0.7 of true depth, fine weave is weak.
 
 ## Test data export (ExportJob.kt)
 Zip parts of at most about 24 MB in Download/Texture Extractor: the json files, `pNNN_lit1.jpg` and `pNNN_dark.jpg` (each 2x2 RAW

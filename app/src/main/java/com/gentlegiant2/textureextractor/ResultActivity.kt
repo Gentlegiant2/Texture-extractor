@@ -167,9 +167,10 @@ class ResultActivity : Activity() {
         info.text = "${intent.getStringExtra(TITLE)}: ${r.width} x ${r.height} (%.0f MP), used ".format(r.width.toLong() * r.height / 1e6) +
             "${r.positionsUsed} of ${r.positions} shots, ${r.seconds} s\n" +
             (if (r.guessed) "Relief is only guessed. Scan at least 3 positions to measure it\n"
-            else "Relief: about %.1f mm from lowest to highest\n".format(r.heightRangeMm)) +
+            else "Relief: about %.2f mm from lowest to highest\n".format(r.heightRangeMm)) +
             (if (r.guessed) "" else "Shine: %s, measured on %.0f%% of the area and estimated elsewhere\n".format(
                 if (r.roughness < 0.35) "glossy" else if (r.roughness < 0.6) "satin" else "matte", r.roughnessMeasured * 100)) +
+            (if (r.sweepUsed > 0) "Shine sweep: ${r.sweepUsed} frames used\n" else "") +
             "Pinch or double-tap to zoom, then drag"
         stage.removeAllViews()
         viewer = CompareView(this, listOf(File(dir, MergeJob.MERGED), File(dir, MergeJob.SINGLE)), listOf(

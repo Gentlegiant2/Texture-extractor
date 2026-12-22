@@ -223,15 +223,18 @@ class ScanCamera(
             listener.onSweepEnd()
             return
         }
+        // Faster than this, the frames themselves are blurred.
+        val tooFast = speed > mode.distance * 0.9
         listener.onStatus(when {
             wrongLens -> "Phone switched lens. Back up a little"
             !tracker.locked -> "Lost track. Slow down"
-            speed > mode.distance * 0.8 -> "Slower"
+            tooFast -> "Too fast, not recording. Slow down"
+            speed > mode.distance * 0.5 -> "Slower"
             else -> "Sweeping"
         }, distance, originX, originY)
         if (now - sweepAsked > 1500 && sweepWaiting > 0) dropUnmatched()
         val far = hypot(originX - sweepX, originY - sweepY) > mode.brush * 0.45
-        if (wrongLens || sweepWaiting >= 3 || !(far || (!tracker.locked && now - sweepAsked > 250))) return
+        if (wrongLens || tooFast || sweepWaiting >= 3 || !(far || (!tracker.locked && now - sweepAsked > 250))) return
         val shot = SweepShot(originX, originY, distance, speed, tracker.locked)
         sweepX = originX
         sweepY = originY

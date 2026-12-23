@@ -94,8 +94,8 @@ class ModelActivity : Activity() {
 
     private lateinit var surface: GLSurfaceView
     private lateinit var note: TextView
-    private lateinit var rotation: Slider
-    private lateinit var softness: Slider
+    private lateinit var turnSlider: Slider
+    private lateinit var blurSlider: Slider
     private val renderer by lazy {
         fun text(name: String) = assets.open(name).bufferedReader().use { it.readText() }
         Renderer(text("model.vert"), text("model.frag"), text("sky.vert"), text("sky.frag")) { problem ->
@@ -320,19 +320,19 @@ class ModelActivity : Activity() {
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             }
         })
-        rotation = Slider(context, "Rotate surroundings", 360, 0, { "$it°" }) {
+        turnSlider = Slider(context, "Rotate surroundings", 360, 0, { "$it°" }) {
             if (!syncing) {
                 renderer.turnAround = (it * PI / 180).toFloat()
                 surface.requestRender()
             }
         }
-        addView(rotation, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
-        softness = Slider(context, "Background blur", 100, (renderer.soft * 100).roundToInt(), { "$it%" }) {
+        addView(turnSlider, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        blurSlider = Slider(context, "Background blur", 100, (renderer.soft * 100).roundToInt(), { "$it%" }) {
             renderer.soft = it / 100f
             getSharedPreferences("settings", MODE_PRIVATE).edit().putInt(SOFT, it).apply()
             surface.requestRender()
         }
-        addView(softness, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        addView(blurSlider, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(label("One finger moves", 13f, Ui.DIM), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -356,8 +356,8 @@ class ModelActivity : Activity() {
             caption.setTextColor(if (k == i) Ui.ACCENT else Ui.DIM)
             (picture.parent as View).isSelected = k == i
         }
-        rotation.active(i != 0)
-        softness.active(i != 0)
+        turnSlider.active(i != 0)
+        blurSlider.active(i != 0)
         showRotation()
     }
 
@@ -365,7 +365,7 @@ class ModelActivity : Activity() {
     private fun showRotation() {
         syncing = true
         val degrees = Math.toDegrees(renderer.turnAround.toDouble())
-        rotation.progress = ((degrees % 360 + 360) % 360).roundToInt()
+        turnSlider.progress = ((degrees % 360 + 360) % 360).roundToInt()
         syncing = false
     }
 

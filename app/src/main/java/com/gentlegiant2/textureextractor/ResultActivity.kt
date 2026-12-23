@@ -8,6 +8,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
@@ -26,6 +27,7 @@ import android.widget.Toast
 import java.io.File
 import java.io.OutputStream
 import kotlin.concurrent.thread
+import kotlin.math.max
 
 /** Merges a scan if needed, then shows its color, normal, height and roughness maps. */
 class ResultActivity : Activity() {
@@ -40,6 +42,7 @@ class ResultActivity : Activity() {
     private lateinit var stage: FrameLayout
     private lateinit var mapButton: Button
     private lateinit var cropButton: Button
+    private lateinit var seamlessButton: Button
     private lateinit var compare: Button
     private lateinit var model: Button
     private lateinit var save: Button
@@ -48,7 +51,9 @@ class ResultActivity : Activity() {
     private lateinit var strength: Button
     private val ticker = Handler(Looper.getMainLooper())
     private var viewer: CompareView? = null
-    private var result: ScanResult? = null
+    private var result: ScanResult? = null    // The scan's own maps
+    private var shown: ScanResult? = null     // The ones on screen: the same, or the seamless tile
+    private var seamless = false
     private var waiting = false
     private var map = 0
     private var crop = true
@@ -59,6 +64,7 @@ class ResultActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         dir = File(intent.getStringExtra(DIR)!!)
         crop = ScanResult.cropOn(this)
+        seamless = Seamless.on(this)
         val pad = (12 * resources.displayMetrics.density).toInt()
 
         info = TextView(this).apply {
@@ -67,21 +73,36 @@ class ResultActivity : Activity() {
             setPadding(pad, pad, pad, pad)
         }
         stage = FrameLayout(this)
-        mapButton = button("") { map = (map + 1) % MAPS.size; labels(); viewer?.index = picture() }
+        mapButton = button("") {
+            map = (map + 1) % MAPS.size
+            labels()
+            if (shown?.tiled == true) viewer?.forget(repeated())
+            viewer?.index = picture()
+        }
         cropButton = button("") {
             crop = !crop
             ScanResult.setCrop(this, crop)
             labels()
-            result?.let { viewer?.bounds = it.area(crop) }
-            viewer?.forget(3)   // The height picture's contrast depends on the area.
+            if (seamless) show()   // The tile has to be cut again.
+            else {
+                result?.let { viewer?.bounds = it.area(crop) }
+                viewer?.forget(files() + 1)   // The height picture's contrast depends on the area.
+            }
+        }
+        seamlessButton = button("") {
+            seamless = !seamless
+            Seamless.set(this, seamless)
+            labels()
+            show()
         }
         model = button("View in 3D") {
-            startActivity(Intent(this, ModelActivity::class.java).putExtra(DIR, dir.path))
+            startActivity(Intent(this, ModelActivity::class.java).putExtra(DIR, dir.path)
+                .putExtra(ModelActivity.TILED, shown?.tiled == true))
         }
         compare = button("Hold: unmerged") {}.apply {
             setOnTouchListener { v, e ->
                 when (e.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> { viewer?.index = 1; v.isPressed = true }
+                    MotionEvent.ACTION_DOWN -> { viewer?.index = if (shown?.tiled == true) repeated() else 1; v.isPressed = true }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { viewer?.index = picture(); v.isPressed = false }
                 }
                 true
@@ -98,7 +119,7 @@ class ResultActivity : Activity() {
             setBackgroundColor(Color.BLACK)
             addView(info, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(stage, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            for (row in listOf(listOf(mapButton, cropButton), listOf(model, compare), listOf(strength, save), listOf(again, export)))
+            for (row in listOf(listOf(mapButton, cropButton, seamlessButton), listOf(model, compare), listOf(strength, save), listOf(again, export)))
                 addView(LinearLayout(context).apply {
                     for (b in row) addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -113,17 +134,22 @@ class ResultActivity : Activity() {
 
     override fun onDestroy() { ticker.removeCallbacksAndMessages(null); super.onDestroy() }
 
-    /** Picture numbers in the viewer: 0 merged, 1 unmerged, 2 normal, 3 height, 4 roughness. */
-    private fun picture() = if (map == 0) 0 else map + 1
+    // Picture numbers in the viewer: the color files (merged, and unmerged unless it is a tile), then normal, height,
+    // roughness, and for a tile the current map repeated.
+    private fun files() = if (shown?.tiled == true) 1 else 2
+    private fun picture() = if (map == 0) 0 else files() + map - 1
+    private fun repeated() = files() + 3
 
     private fun labels() {
         strength.text = "Normals: ${result?.normalStrength ?: 1}x"
-        mapButton.text = "Showing: ${MAPS[map]}"
-        cropButton.text = if (crop) "Smart crop: on" else "Smart crop: off"
+        mapButton.text = "Map: ${MAPS[map]}"
+        cropButton.text = if (crop) "Crop: on" else "Crop: off"
+        seamlessButton.text = if (seamless) "Seamless: on" else "Seamless: off"
+        compare.text = if (seamless) "Hold: repeated" else "Hold: unmerged"
     }
 
     private fun buttons(ready: Boolean, retry: Boolean) {
-        for (b in listOf(mapButton, cropButton, model, compare, save, strength)) b.isEnabled = ready
+        for (b in listOf(mapButton, cropButton, seamlessButton, model, compare, save, strength)) b.isEnabled = ready
         export.isEnabled = ready && !ExportJob.isRunning()
         again.isEnabled = retry
     }
@@ -141,9 +167,12 @@ class ResultActivity : Activity() {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 if (problem != null) Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
-                viewer?.forget(2)
-                buttons(ready = true, retry = true)
                 labels()
+                if (seamless) show()
+                else {
+                    viewer?.forget(files())
+                    buttons(ready = true, retry = true)
+                }
             }
         }
     }
@@ -188,6 +217,12 @@ class ResultActivity : Activity() {
         }
         result = r
         labels()
+        if (seamless && !Seamless.isReady(r, crop)) {
+            makeTile(r)
+            return
+        }
+        val t = if (seamless) try { ScanResult(dir, tiled = true) } catch (e: Exception) { r } else r
+        shown = t
         info.text = "${intent.getStringExtra(TITLE)}: ${r.width} x ${r.height} (%.0f MP), used ".format(r.width.toLong() * r.height / 1e6) +
             "${r.positionsUsed} of ${r.positions} shots, ${r.seconds} s\n" +
             (if (r.guessed) "Relief is only guessed. Scan at least 3 positions to measure it\n"
@@ -195,18 +230,75 @@ class ResultActivity : Activity() {
             (if (r.guessed) "" else "Shine: %s, measured on %.0f%% of the area and estimated elsewhere\n".format(
                 if (r.roughness < 0.35) "glossy" else if (r.roughness < 0.6) "satin" else "matte", r.roughnessMeasured * 100)) +
             (if (r.sweepUsed > 0) "Shine sweep: ${r.sweepUsed} frames used\n" else "") +
+            (if (t.tiled) "Seamless tile: ${t.width} x ${t.height}\n" else "") +
             "Pinch or double-tap to zoom, then drag"
         stage.removeAllViews()
-        viewer = CompareView(this, listOf(File(dir, MergeJob.MERGED), File(dir, MergeJob.SINGLE)), listOf(
-            { BitmapFactory.decodeFile(File(dir, MergeJob.NORMAL).path) },
-            { r.heightPicture(r.onMap(r.area(crop))) },
-            { BitmapFactory.decodeFile(File(dir, MergeJob.ROUGH).path) },
-        )).also {
-            it.bounds = r.area(crop)
+        val colors = if (t.tiled) listOf(t.colorFile) else listOf(t.colorFile, File(dir, MergeJob.SINGLE))
+        val others = listOf<() -> Bitmap>(
+            { BitmapFactory.decodeFile(t.normalFile.path) },
+            { t.heightPicture(t.onMap(t.area(crop))) },
+            { BitmapFactory.decodeFile(t.roughFile.path) },
+        )
+        val loaders = if (t.tiled) others + listOf({ fourTimes(t) }) else others
+        viewer = CompareView(this, colors, loaders).also {
+            it.bounds = t.area(crop)
             it.index = picture()
             stage.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         buttons(ready = true, retry = true)
+    }
+
+    /** Cutting the tile takes a few seconds, so it happens in the background. */
+    private fun makeTile(r: ScanResult) {
+        stage.removeAllViews()
+        viewer = null
+        shown = null
+        buttons(ready = false, retry = false)
+        info.text = "Making the seamless tile. This takes a few seconds"
+        val cropped = crop
+        thread {
+            val problem = try {
+                Seamless.make(r, cropped)
+                if (Seamless.isReady(r, cropped)) null else "Could not make a seamless tile"
+            } catch (e: Exception) { "Could not make a seamless tile: ${e.message ?: e}"
+            } catch (e: OutOfMemoryError) { "Not enough memory. Close other apps and try again" }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                if (problem != null) {
+                    Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
+                    seamless = false
+                    Seamless.set(this, false)
+                }
+                show()
+            }
+        }
+    }
+
+    /** The current map of the tile side by side with itself, to show that the edges meet. */
+    private fun fourTimes(t: ScanResult): Bitmap {
+        val limit = 2000
+        fun read(file: File): Bitmap {
+            var sample = 1
+            while (max(t.width, t.height) / sample > limit) sample *= 2
+            return BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+        }
+        val one = when (map) {
+            1 -> read(t.normalFile)
+            2 -> {
+                val whole = t.heightPicture(t.onMap(t.full))
+                val s = minOf(1f, limit / max(whole.width, whole.height).toFloat())
+                Bitmap.createScaledBitmap(whole, (whole.width * s).toInt(), (whole.height * s).toInt(), true)
+                    .also { if (it !== whole) whole.recycle() }
+            }
+            3 -> read(t.roughFile)
+            else -> read(t.colorFile)
+        }
+        val four = Bitmap.createBitmap(one.width * 2, one.height * 2, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(four)
+        for (y in 0..1) for (x in 0..1)
+            canvas.drawBitmap(one, null, Rect(x * one.width, y * one.height, (x + 1) * one.width, (y + 1) * one.height), null)
+        one.recycle()
+        return four
     }
 
     /** Saves a small copy of the scan for tuning the app away from the phone. */
@@ -244,22 +336,24 @@ class ResultActivity : Activity() {
     }
 
     private fun saveToGallery() {
-        val r = result ?: return
+        val r = shown ?: return
         val cropped = crop
         save.isEnabled = false
         save.text = "Saving"
         thread {
             val message = try {
-                val name = "texture-${dir.name}"
+                val name = "texture-${dir.name}" + if (r.tiled) "-seamless" else ""
+                val picture = r.area(cropped)
+                val whole = picture == r.full
                 export("$name-color.jpg", "image/jpeg") { out ->
-                    if (!cropped) File(dir, MergeJob.MERGED).inputStream().use { it.copyTo(out) }
-                    else part(File(dir, MergeJob.MERGED), r.crop, Bitmap.CompressFormat.JPEG, 97, out)
+                    if (whole) r.colorFile.inputStream().use { it.copyTo(out) }
+                    else part(r.colorFile, picture, Bitmap.CompressFormat.JPEG, 97, out)
                 }
-                val area = r.onMap(r.area(cropped))
-                for ((label, file) in listOf("normal" to MergeJob.NORMAL, "roughness" to MergeJob.ROUGH))
+                val area = r.onMap(picture)
+                for ((label, file) in listOf("normal" to r.normalFile, "roughness" to r.roughFile))
                     export("$name-$label.png", "image/png") { out ->
-                        if (!cropped) File(dir, file).inputStream().use { it.copyTo(out) }
-                        else part(File(dir, file), area, Bitmap.CompressFormat.PNG, 100, out)
+                        if (whole) file.inputStream().use { it.copyTo(out) }
+                        else part(file, area, Bitmap.CompressFormat.PNG, 100, out)
                     }
                 export("$name-height.png", "image/png") { out ->
                     val h = r.heights()

@@ -19,7 +19,8 @@ textures with normal and height maps. Target phone: Galaxy S26 Ultra.
 
 ## Roadmap
 Camera check (done) -> guided capture (done) -> merge of the whole area (done) -> normals, height, smart crop, 3D viewer (done) -> roughness, close-up mode, lens correction (0.7) -> shine sweep capture and test data export (0.8) ->
-roughness and relief from the sweep, room light and glare removed, flat stays flat, sharper color (0.9) -> seamless tiling
+roughness and relief from the sweep, room light and glare removed, flat stays flat, sharper color (0.9) -> purple glare fix,
+video-style sweep, photographed surroundings in 3D, seamless tiling (next release)
 
 ## Merge (app/src/main/cpp)
 `merge.cpp` is plain C++ with no Android code, so it can be compiled and tested on a computer.
@@ -31,6 +32,9 @@ trust map against the median view -> separate flash falloff from surface color, 
 from all frames gathered straight into the output -> sharpening.
 Output is up to 2x per side from 6 positions, 1.5x from 2, 1x from one.
 Color: if the DNG has no usable white point (0.3 scans store 1,1,1), white is computed for a 5000 K torch.
+Blown out spots: green clips first under the flash and white balance then lifts red and blue, which showed as purple.
+Clipped pixels get no vote, other shots fill them, and spots no shot saw turn white. The camera also darkens later shots
+as soon as 0.3% of a picture clips (never below a third of the first exposure).
 Raise `ENGINE` in MergeJob.kt when results improve, so old merges are redone on opening.
 Tested on simulated scans: detail just past a single shot's pixel limit matched the truth 0.71 vs 0.39.
 
@@ -58,8 +62,10 @@ false hills and steps at shot edges, normals were weak with noisy corners, and c
 patches. The simulations are too clean, so tune on exported real scans.
 
 ## Shine sweep (Sweep.kt, sweepStep in ScanCamera.kt, shrink.h)
-Optional, after at least 3 photos. While the phone moves, dark short RAW frames are taken every 0.45 brush widths, averaged
-down (green 1020x765, red and blue 510x382) and stored as `255*sqrt(level)`, 255 = blown out.
+Optional, after at least 3 photos. It runs like a video: one repeating request (preview, tracking frames and RAW) with fixed
+settings and the torch on, so nothing blinks. The preview is brightened by a tone curve, which leaves RAW alone. A RAW frame is
+picked from the stream every 0.45 brush widths, averaged down (green 1020x765, red and blue 510x382) and stored as
+`255*sqrt(level)`, 255 = blown out.
 
 ## Relief and roughness from the sweep (measureFromSweep in merge.cpp, 0.9)
 Runs after `measureRelief` when at least 15 sweep frames found their place. Grid: 2 x 2 canvas half pixels. Uses green only.
@@ -92,7 +98,18 @@ option switches instantly and applies to viewing, 3D and saving.
 
 ## 3D viewer
 `Models.kt` builds the shapes and `assets/model.*` are the shaders, both testable off the phone (WebGL2 runs the shaders).
-Repeats are mirrored in the shader to hide seams.
+Repeats are mirrored in the shader to hide seams, except for a seamless tile (`uTiled`). One finger turns or moves the light,
+two fingers pinch and move the view.
+Surroundings are CC0 HDRIs from Poly Haven, converted by `tools/make_env.cpp` into `assets/env/*.env` (reflections
+prefiltered by roughness, matte light as spherical harmonics, the brightest spot as the key light). `assets/sky.*` draws them
+blurred behind the shape.
+
+## Seamless tiling (app/src/main/cpp/tile.h, Seamless.kt)
+Plain C++, testable off the phone. `planTile` works on a 512 px copy of the color picture: it evens out broad light and dark,
+picks the period where opposite sides match best (with a small vertical or sideways offset for crooked patterns) and cuts a
+winding seam from left to right and from bottom to top. The same plan cuts color, normals, roughness and height at full size.
+The tile is cut on demand into `seamless_*` files next to the result; `seamless.json` says what it was cut from, so it is made
+again after a new merge, a crop change or another normal strength. A single standout mark still shows in every repeat.
 
 ## Scan files
 `<external files>/scans/<yyyyMMdd-HHmmss>/`: `scan.json` (lens data), `shots.jsonl` (one line per position),

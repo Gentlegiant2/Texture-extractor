@@ -10,6 +10,7 @@ uniform vec2 uRepeat;     // Texture repeats per model unit
 uniform float uLift;      // Model units between height 0 and 1
 uniform float uBlur;      // Which level of the height map the mesh follows
 uniform highp sampler2D uHeight;
+uniform bool uTiled;
 out vec3 vPosition;
 out vec3 vNormal;
 out vec4 vTangent;
@@ -20,7 +21,7 @@ vec2 fold(vec2 t) { return 1.0 - abs(mod(t, 2.0) - 1.0); }
 void main() {
     vUv = aUv * uRepeat;
     // A blurrier level suits the mesh, which is coarser than the texture. The normal map adds the rest.
-    float h = textureLod(uHeight, fold(vUv), uBlur).r - 0.5;
+    float h = textureLod(uHeight, uTiled ? vUv : fold(vUv), uBlur).r - 0.5;
     vec3 p = uTurn * (aPosition + aNormal * h * uLift * abs(aTangent.w));
     vPosition = p;
     vNormal = uTurn * aNormal;

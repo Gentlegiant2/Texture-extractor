@@ -32,7 +32,7 @@ object MergeJob {
     const val HEIGHT = "height.r16"
     private const val MAX_POSITIONS = 40
     /** Raise this when merging improves, so older results are redone when opened. */
-    private const val ENGINE = 5
+    private const val ENGINE = 6
 
     @Volatile private var dir: File? = null
     @Volatile private var native: NativeMerger? = null

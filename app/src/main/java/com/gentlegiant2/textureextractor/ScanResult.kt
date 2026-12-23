@@ -14,9 +14,13 @@ import java.nio.ShortBuffer
 import java.nio.channels.FileChannel
 import kotlin.math.max
 
-/** A finished merge on disk: its sizes, its crop and its maps. */
-class ScanResult(val dir: File) {
-    private val o = JSONObject(File(dir, "merge.json").readText())
+/** A finished merge on disk: its sizes, its crop and its maps. With tiled, the seamless copy of them (see Seamless). */
+class ScanResult(val dir: File, val tiled: Boolean = false) {
+    private val o = JSONObject(File(dir, if (tiled) Seamless.DETAILS else "merge.json").readText())
+    val colorFile = File(dir, if (tiled) Seamless.COLOR else MergeJob.MERGED)
+    val normalFile = File(dir, if (tiled) Seamless.NORMAL else MergeJob.NORMAL)
+    val roughFile = File(dir, if (tiled) Seamless.ROUGH else MergeJob.ROUGH)
+    private val heightFile = File(dir, if (tiled) Seamless.HEIGHT else MergeJob.HEIGHT)
     val width = o.getInt("width")
     val height = o.getInt("height")
     val mapWidth = o.getInt("map_width")
@@ -45,13 +49,15 @@ class ScanResult(val dir: File) {
 
     /** The same area in the smaller normal and height maps. */
     fun onMap(r: Rect): Rect {
-        val s = mapWidth / width.toDouble()
-        val left = (r.left * s).toInt().coerceIn(0, mapWidth - 2)
-        val top = (r.top * s).toInt().coerceIn(0, mapHeight - 2)
-        return Rect(left, top, (r.right * s).toInt().coerceIn(left + 1, mapWidth), (r.bottom * s).toInt().coerceIn(top + 1, mapHeight))
+        // Whole numbers, so that the whole picture is exactly the whole map.
+        fun at(v: Int) = (v.toLong() * mapWidth / width).toInt()
+        fun down(v: Int) = (v.toLong() * mapHeight / height).toInt()
+        val left = at(r.left).coerceIn(0, mapWidth - 2)
+        val top = down(r.top).coerceIn(0, mapHeight - 2)
+        return Rect(left, top, at(r.right).coerceIn(left + 1, mapWidth), down(r.bottom).coerceIn(top + 1, mapHeight))
     }
 
-    fun heights(): ShortBuffer = RandomAccessFile(File(dir, MergeJob.HEIGHT), "r").use { f ->
+    fun heights(): ShortBuffer = RandomAccessFile(heightFile, "r").use { f ->
         f.channel.map(FileChannel.MapMode.READ_ONLY, 0, f.length()).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
     }
 
@@ -83,7 +89,7 @@ class ScanResult(val dir: File) {
         return b
     }
 
-    /** Draws the normal map again from the heights, at another strength. */
+    /** Draws the normal map again from the heights, at another strength. Only for the scan's own maps, not a tile. */
     fun makeNormals(strength: Int) {
         val b = Bitmap.createBitmap(mapWidth, mapHeight, Bitmap.Config.ARGB_8888)
         try {
@@ -100,11 +106,11 @@ class ScanResult(val dir: File) {
     }
 
     /** Part of a picture, no larger than limit on its long side, flipped so row 0 is the bottom, as OpenGL wants. */
-    fun texture(file: String, area: Rect, limit: Int): Bitmap {
+    fun texture(file: File, area: Rect, limit: Int): Bitmap {
         val long = max(area.width(), area.height())
         var sample = 1
         while (long / (sample * 2) >= limit) sample *= 2
-        val d = BitmapRegionDecoder.newInstance(File(dir, file).path)
+        val d = BitmapRegionDecoder.newInstance(file.path)
         val part = try { d.decodeRegion(area, BitmapFactory.Options().apply { inSampleSize = sample }) } finally { d.recycle() }
         val s = minOf(1f, limit / max(part.width, part.height).toFloat())
         val out = Bitmap.createBitmap(part, 0, 0, part.width, part.height, Matrix().apply { setScale(s, -s) }, true)

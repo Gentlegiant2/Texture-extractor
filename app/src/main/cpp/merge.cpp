@@ -496,6 +496,7 @@ struct Merger::Impl {
     std::vector<float> depth;           // How many frames cover each cell.
     std::vector<uint8_t> seen;          // How many frames cover each cell, unsmoothed.
     std::array<std::vector<float>, 3> surface;  // Even-lit color of each cell.
+    std::array<std::vector<float>, 3> chroma;   // The same, smoothed and without holes, to repair blown-out spots.
     Img haze;                           // Glare left in the merged color, on the working grid, in RAW units of green.
     double neutral[3] = {1, 1, 1};      // What white light looks like to the camera, next to green.
     Img evenLight;                      // Per canvas half pixel: removes leftover shading from the merged color.
@@ -823,6 +824,25 @@ struct Merger::Impl {
 
     // ---- Lighting ----
 
+    // Blown-out pixels have lost their color: green fills up first, and white balance then turns the spot purple. So all
+    // colors of such a spot are always dropped together. a and b count half pixels.
+    static bool blown(const Dng& r, int a, int b) {
+        const float clip = r.white * 0.98f;
+        return r.raw(2 * a, 2 * b) >= clip || r.raw(2 * a + 1, 2 * b) >= clip || r.raw(2 * a, 2 * b + 1) >= clip || r.raw(2 * a + 1, 2 * b + 1) >= clip;
+    }
+
+    // For a spot that no frame saw without blowing out: the surface's own color there, as bright as the brightest channel
+    // says. share is how much of c came from blown-out pixels. hx and hy are canvas half pixels.
+    void recover(float hx, float hy, float share, float* c) const {
+        float s[3], level = 0;
+        for (int k = 0; k < 3; k++) {
+            s[k] = std::max(cell(chroma[k], hx, hy), 1e-3f);
+            level = std::max(level, c[k] / s[k]);
+        }
+        level = std::min(level, 2.5f);
+        for (int k = 0; k < 3; k++) c[k] += share * (s[k] * level - c[k]);
+    }
+
     // Average level of each color in every canvas cell.
     void cellColors(const Frame& f, std::vector<float> out[3]) const {
         for (int c = 0; c < 3; c++) out[c].assign((size_t)cw * ch, 0);
@@ -830,18 +850,27 @@ struct Merger::Impl {
         for (int cy = f.oy / CELL; cy < ch && cy * CELL <= f.oy + f.bh + CELL; cy++)
             for (int cx = f.ox / CELL; cx < cw && cx * CELL <= f.ox + f.bw + CELL; cx++) {
                 double sum[3] = {0, 0, 0}, cnt[3] = {0, 0, 0};
+                int all = 0, kept = 0;
                 for (int j = 0; j < CELL; j++) for (int i = 0; i < CELL; i++) {
                     float x = cx * CELL + i - CELL / 2.f, y = cy * CELL + j - CELL / 2.f, u, v;
                     if (x < 0 || y < 0 || x >= CW || y >= CH) continue;
                     f.toFrame(x, y, u, v);
                     int a = (int)std::lround(u), b = (int)std::lround(v);
                     if (a < 0 || b < 0 || a >= hw || b >= hh) continue;
+                    all++;
+                    if (blown(r, a, b)) continue;
+                    kept++;
                     for (int q = 0; q < 4; q++) {
                         int c = r.cfa[q];
                         sum[c] += r.at(2 * a + (q & 1), 2 * b + (q >> 1)); cnt[c]++;
                     }
                 }
-                for (int c = 0; c < 3; c++) if (cnt[c] > 200) out[c][(size_t)cy * cw + cx] = (float)std::max(sum[c] / cnt[c], 0.5);
+                // Mostly blown out: the frame sees the cell, but says nothing about its color.
+                const bool glared = all > 200 && kept * 5 < all * 2;
+                for (int c = 0; c < 3; c++) {
+                    if (glared) out[c][(size_t)cy * cw + cx] = -1;
+                    else if (cnt[c] > 200) out[c][(size_t)cy * cw + cx] = (float)std::max(sum[c] / cnt[c], 0.5);
+                }
             }
     }
 
@@ -879,7 +908,7 @@ struct Merger::Impl {
         std::vector<std::array<std::vector<float>, 3>> cells(frames.size());
         parallel((int)used.size(), 16, [&](int i) { cellColors(frames[used[i]], cells[used[i]].data()); });
         depth.assign((size_t)cw * ch, 0);
-        for (int i : used) for (size_t q = 0; q < depth.size(); q++) if (cells[i][1][q] > 0) depth[q]++;
+        for (int i : used) for (size_t q = 0; q < depth.size(); q++) if (cells[i][1][q] != 0) depth[q]++;
 
         std::vector<int> heads;
         int home = 0;
@@ -923,7 +952,9 @@ struct Merger::Impl {
         }
         for (int i = 0; i < N; i++) normal[i * N + i] += i < T ? 1e-3 * obs.size() : 1e-6;
         std::array<std::vector<float>, 3> target;
-        for (int c = 0; c < 3; c++) {
+        std::vector<float> trusted(obs.size());
+        for (size_t i = 0; i < obs.size(); i++) trusted[i] = obs[i].weight;
+        for (int c : {1, 0, 2}) {      // Green first: it decides which views glare.
             std::vector<double> albedo((size_t)cw * ch, 0), x(N, 0);
             auto even = [&](const Obs& o) {
                 double y = o.v[c] - x[T + o.view];
@@ -945,7 +976,18 @@ struct Merger::Impl {
                 for (size_t i = 0; i < s.size(); i++) albedo[i] = s[i] / n[i];
             }
             std::vector<double> s(albedo.size(), 0), n(albedo.size(), 0);
-            for (auto& o : obs) { s[o.cell] += o.weight * even(o); n[o.cell] += o.weight; }
+            // Glare only ever adds light, so a view that shows a spot brighter than the others do is not believed. The
+            // flash's glare sits near the middle of the picture, where a view would otherwise count the most.
+            if (c == 1) for (int round = 0; round < 4; round++) {
+                std::fill(s.begin(), s.end(), 0); std::fill(n.begin(), n.end(), 0);
+                for (size_t k = 0; k < obs.size(); k++) { s[obs[k].cell] += trusted[k] * even(obs[k]); n[obs[k].cell] += trusted[k]; }
+                for (size_t k = 0; k < obs.size(); k++) {
+                    const double over = std::max(0.0, even(obs[k]) - s[obs[k].cell] / n[obs[k].cell]) / 0.07;
+                    trusted[k] = (float)(obs[k].weight / (1 + over * over * over * over));
+                }
+                std::fill(s.begin(), s.end(), 0); std::fill(n.begin(), n.end(), 0);
+            }
+            for (size_t k = 0; k < obs.size(); k++) { s[obs[k].cell] += trusted[k] * even(obs[k]); n[obs[k].cell] += trusted[k]; }
             target[c].assign(albedo.size(), 0);
             for (size_t i = 0; i < s.size(); i++) if (n[i] > 0) target[c][i] = (float)std::exp(s[i] / n[i] + x[T + home]);
         }
@@ -959,6 +1001,7 @@ struct Merger::Impl {
         seen.resize(depth.size());
         for (size_t i = 0; i < depth.size(); i++) seen[i] = (uint8_t)std::min(255.f, depth[i]);
         surface = target;
+        for (int c = 0; c < 3; c++) chroma[c] = smooth(target[c], 1.2f);
         for (float& d : depth) d = std::max(d, 1.f);
         depth = smooth(depth, 2);
     }
@@ -2668,6 +2711,7 @@ struct Merger::Impl {
                     float k = v.trust[(size_t)std::clamp(2 * y - v.y0, 0, v.h - 1) * v.w + std::clamp(2 * x - v.x0, 0, v.w - 1)] / 255.f;
                     if (f.sharpest) k += 2e-3f;
                     k *= std::min(1.f, 2.f * std::min({a, b, hw - 1 - a, hh - 1 - b}) / 100.f);
+                    if (blown(r, a, b)) continue;
                     float s = 0;
                     for (int q = 0; q < 4; q++) if (r.cfa[q] == 1) s += r.at(2 * a + (q & 1), 2 * b + (q >> 1)) / 2;
                     m.at(x, y) += k * s * cell(f.gain[1], 2.f * x, 2.f * y); w.at(x, y) += k;
@@ -3043,10 +3087,13 @@ struct Merger::Impl {
     // Fills one block of linear camera colors by collecting nearby RAW pixels from every shot.
     void block(int x0, int y0, int bw, int bh, float* rgb, int stride) const {
         const float inv = (float)(1 / stats.scale);
-        static thread_local std::vector<float> num, den;
+        static thread_local std::vector<float> num, den, clean, hot;
         static thread_local Lattice l;
         num.assign((size_t)bw * bh * 3, 0);
         den.assign((size_t)bw * bh * 3, 0);
+        clean.assign((size_t)bw * bh, 0);
+        hot.assign((size_t)bw * bh, 0);
+        constexpr float BLOWN = 1e-4f;     // What a blown-out spot counts for while any other frame has it.
         // With few shots each one has to cover more area to avoid holes.
         const float count = cell(depth, (x0 + bw / 2) * inv / 2, (y0 + bh / 2) * inv / 2);
         const float sigma = std::clamp(0.7f - 0.32f * (count - 6) / 18, 0.38f, 0.7f);
@@ -3087,19 +3134,29 @@ struct Merger::Impl {
                     }
                     float* N = &num[((size_t)y * bw + x) * 3];
                     float* D = &den[((size_t)y * bw + x) * 3];
+                    float level[9];
+                    bool over = false;
+                    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+                        level[j * 3 + i + 4] = r.raw(px + i, py + j);
+                        over |= level[j * 3 + i + 4] >= clip;
+                    }
+                    (over ? hot : clean)[(size_t)y * bw + x] += weight;
+                    const float share = over ? weight * BLOWN : weight;
                     for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
                         const int X = px + i, Y = py + j, s = (Y & 1) * 2 + (X & 1), ch3 = r.cfa[s];
-                        const float raw = r.raw(X, Y);
-                        const float ww = weight * wx[i + 1] * wy[j + 1] * (raw >= clip ? 1e-3f : 1.f);
-                        N[ch3] += ww * (raw - r.black[s]) * gains[ch3];
+                        const float ww = share * wx[i + 1] * wy[j + 1];
+                        N[ch3] += ww * (level[j * 3 + i + 4] - r.black[s]) * gains[ch3];
                         D[ch3] += ww;
                     }
                 }
             }
         }
-        for (int y = 0; y < bh; y++) for (int x = 0; x < bw; x++) for (int c = 0; c < 3; c++) {
-            size_t i = ((size_t)y * bw + x) * 3 + c;
-            rgb[((size_t)y * stride + x) * 3 + c] = den[i] > 0 ? num[i] / den[i] : 0;
+        for (int y = 0; y < bh; y++) for (int x = 0; x < bw; x++) {
+            const size_t p = (size_t)y * bw + x;
+            float* o = &rgb[((size_t)y * stride + x) * 3];
+            for (int c = 0; c < 3; c++) o[c] = den[p * 3 + c] > 0 ? num[p * 3 + c] / den[p * 3 + c] : 0;
+            const float bad = BLOWN * hot[p];
+            if (bad > 0.002f * clean[p]) recover(((x0 + x + 0.5f) * inv - 1) / 2, ((y0 + y + 0.5f) * inv - 1) / 2, bad / (clean[p] + bad), o);
         }
     }
 
@@ -3153,6 +3210,14 @@ struct Merger::Impl {
         std::vector<float> src((size_t)sw * (bottom - top + 1) * 3);
         for (int y = top; y <= bottom; y++) for (int x = left; x <= right; x++)
             demosaic(*f->raw, std::clamp(x, 0, w - 1), std::clamp(y, 0, h - 1), &src[((size_t)(y - top) * sw + x - left) * 3]);
+        // Which of those lie near a blown-out value.
+        const int sh = bottom - top + 1;
+        std::vector<uint8_t> near((size_t)sw * sh, 0);
+        const float clip = f->raw->white * 0.98f;
+        for (int y = 0; y < sh; y++) for (int x = 0; x < sw; x++)
+            if (f->raw->raw(std::clamp(x + left, 0, w - 1), std::clamp(y + top, 0, h - 1)) >= clip)
+                for (int j = std::max(0, y - 2); j <= std::min(sh - 1, y + 2); j++)
+                    for (int i = std::max(0, x - 2); i <= std::min(sw - 1, x + 2); i++) near[(size_t)j * sw + i] = 1;
         for (int y = 0; y < bh; y++) for (int x = 0; x < bw; x++) {
             const int q = y / STEP * l.w + x / STEP;
             const float fu = (x % STEP) / (float)STEP, fv = (y % STEP) / (float)STEP;
@@ -3168,7 +3233,11 @@ struct Merger::Impl {
                 const float* p = &src[((size_t)(iy - 1 + j - top) * sw + ix - 1 + i - left) * 3];
                 for (int e = 0; e < 3; e++) o[e] += ky[j] * kx[i] * p[e];
             }
-            for (int e = 0; e < 3; e++) rgb[((size_t)y * stride + x) * 3 + e] = o[e] * mix(l.g[e]);
+            float* out = &rgb[((size_t)y * stride + x) * 3];
+            for (int e = 0; e < 3; e++) out[e] = o[e] * mix(l.g[e]);
+            const size_t at = (size_t)(iy - top) * sw + ix - left;
+            if (near[at] | near[at + 1] | near[at + sw] | near[at + sw + 1])
+                recover(((x0 + x + 0.5f) / (float)stats.scale - 1) / 2, ((y0 + y + 0.5f) / (float)stats.scale - 1) / 2, 1, out);
         }
     }
 };
@@ -3341,7 +3410,8 @@ void Merger::render(bool merged, uint8_t* rgba, size_t strideBytes) {
         for (size_t i = 0; i < luma.size(); i++) {
             float* q = &rgb[i * 3];
             const float lit = merged ? m.evenLight.bilinear((i % W) * inv / 2, (t + i / W) * inv / 2) : 1.f;
-            const float fog = merged && m.haze.w ? m.haze.bilinear((i % W) * inv / 4 - 0.25f, (t + i / W) * inv / 4 - 0.25f) : 0.f;
+            float fog = merged && m.haze.w ? m.haze.bilinear((i % W) * inv / 4 - 0.25f, (t + i / W) * inv / 4 - 0.25f) : 0.f;
+            if (fog > 0) for (int k = 0; k < 3; k++) fog = std::min(fog, 0.5f * std::max(0.f, q[k]) / (float)m.neutral[k]);
             const float c[3] = {(q[0] - fog * (float)m.neutral[0]) * lit, (q[1] - fog * (float)m.neutral[1]) * lit, (q[2] - fog * (float)m.neutral[2]) * lit};
             for (int k = 0; k < 3; k++) {
                 float v = (float)(m.color[k * 3] * c[0] + m.color[k * 3 + 1] * c[1] + m.color[k * 3 + 2] * c[2]);

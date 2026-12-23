@@ -12,11 +12,17 @@ uniform float uDepth;      // Strength of the relief
 uniform sampler2D uRough;
 uniform float uShine;      // -1 all matte, 0 as measured, 1 much shinier
 uniform int uLook;         // 0 full, 1 clay, 2 normals
+uniform vec3 uLightColor;
+uniform bool uRoom;        // False: the plain light. True: a photographed surrounding (tools/make_env.cpp).
+uniform highp sampler2D uEnv;
+uniform mat3 uEnvTurn;     // From the world's directions to the picture's
+uniform vec3 uSH[9];       // Matte light from all around
+uniform bool uTiled;       // The maps repeat as they are
 out vec4 oColor;
 
 const float PI = 3.14159265;
 
-// Every second repeat is mirrored, so the texture's edges always meet.
+// Unless the texture tiles by itself, every second repeat is mirrored, so its edges always meet.
 vec2 fold(vec2 t) { return 1.0 - abs(mod(t, 2.0) - 1.0); }
 
 vec3 sky(vec3 d, float rough) {
@@ -27,13 +33,34 @@ vec3 sky(vec3 d, float rough) {
     return c + w * vec3(1.6, 1.5, 1.4) * (1.0 - 0.8 * rough);
 }
 
+// The surrounding in a direction, blurred as a surface of this roughness would reflect it.
+vec3 around(vec3 d, float rough) {
+    d = uEnvTurn * d;
+    vec2 t = vec2(atan(d.x, -d.z) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI);
+    return textureLod(uEnv, t, rough * 6.0).rgb;
+}
+
+vec3 matte(vec3 d) {
+    d = uEnvTurn * d;
+    return max(uSH[0] + uSH[1] * d.y + uSH[2] * d.z + uSH[3] * d.x + uSH[4] * d.x * d.y + uSH[5] * d.y * d.z
+        + uSH[6] * (3.0 * d.z * d.z - 1.0) + uSH[7] * d.x * d.z + uSH[8] * (d.x * d.x - d.y * d.y), 0.0);
+}
+
+// How much of the surrounding a surface mirrors back at this angle (Karis' fit).
+float mirrored(float nv, float rough) {
+    vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a + r.zw;
+    return 0.04 * ab.x + ab.y;
+}
+
 void main() {
     bool bare = vUv.x < -5.0;    // The back and sides of the plane carry no scan.
-    vec2 uv = fold(vUv);
+    vec2 uv = uTiled ? vUv : fold(vUv);
     vec2 dx = dFdx(vUv), dy = dFdy(vUv);
     vec3 map = textureGrad(uNormal, uv, dx, dy).xyz * 2.0 - 1.0;
     // Mirrored repeats lean the other way.
-    map.xy *= 1.0 - 2.0 * step(1.0, mod(vUv, 2.0));
+    if (!uTiled) map.xy *= 1.0 - 2.0 * step(1.0, mod(vUv, 2.0));
     map.xy *= uDepth;
     if (bare) map = vec3(0.0, 0.0, 1.0);
     float measured = bare ? 0.8 : textureGrad(uRough, uv, dx, dy).r;
@@ -55,10 +82,14 @@ void main() {
     float k = (rough + 1.0) * (rough + 1.0) / 8.0;
     float G = 1.0 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
     float F = 0.04 + 0.96 * pow(1.0 - vh, 5.0);
-    vec3 color = (albedo * (1.0 - F) / PI + D * G * F / 4.0) * nl * vec3(2.7, 2.6, 2.45);
+    vec3 color = (albedo * (1.0 - F) / PI + D * G * F / 4.0) * nl * uLightColor;
 
-    float Fv = 0.04 + (max(1.0 - rough, 0.04) - 0.04) * pow(1.0 - nv, 5.0);
-    color += albedo * sky(n, 1.0) * 0.6 + sky(reflect(-V, n), rough) * Fv;
+    if (uRoom) {
+        color += albedo * matte(n) + around(reflect(-V, n), rough) * mirrored(nv, rough);
+    } else {
+        float Fv = 0.04 + (max(1.0 - rough, 0.04) - 0.04) * pow(1.0 - nv, 5.0);
+        color += albedo * sky(n, 1.0) * 0.6 + sky(reflect(-V, n), rough) * Fv;
+    }
     color = color * (2.51 * color + 0.03) / (color * (2.43 * color + 0.59) + 0.14);
     oColor = vec4(pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
 }

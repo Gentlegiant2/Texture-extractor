@@ -224,12 +224,15 @@ Surroundings are CC0 HDRIs from Poly Haven, converted by `tools/make_env.cpp` in
 prefiltered by roughness, matte light as spherical harmonics, the brightest spot as the key light). `assets/sky.*` draws them
 blurred behind the shape.
 
-Repeat is a slider from 1x to 8x and only a shader uniform; round shapes use a whole number around (`Models.around`).
+Texture size is a slider from 10% to 1000% and only shader uniforms. At 100% the scan spans one side of the cube, and it grows
+from the front of each shape (`Models.center`). A seamless tile is wider than the scan and takes that much more room
+(`span` in Maps), so switching Seamless never changes the size. Round shapes use a whole number around (`Models.around`)
+until less than one fits; joins are at the back. The viewer loads at most 4096 px, so very large sizes look soft.
 Surroundings can be turned and the background blurred (`uSoft` in `sky.frag`). The HDRIs are small, so even 0% is soft.
 
 The menu is a `PullSheet` lying over the full screen 3D view: swipe it down to leave only its tab. Its handle is as wide
 as the menu while up, and nothing fades. `Renderer.raise` moves the
-shape up to stay clear of it. Seamless On/Off under Material is the same stored setting as the result screen's button.
+shape up to stay clear of it. Seamless On/Off, at the top of Material, is the same stored setting as the result screen's button.
 
 ## Color settings (ColorLook.kt, color.h)
 Brightness, contrast, saturation, warmth and sharpness, set under Color in the 3D menu and kept per scan in `color.json`.

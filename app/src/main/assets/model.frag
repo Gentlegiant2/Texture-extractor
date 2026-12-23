@@ -4,6 +4,7 @@ in vec3 vPosition;
 in vec3 vNormal;
 in vec4 vTangent;
 in vec2 vUv;
+in float vBare;
 uniform sampler2D uColor;
 uniform sampler2D uNormal;
 uniform vec3 uEye;
@@ -71,7 +72,7 @@ vec3 tuned(vec2 uv, vec2 dx, vec2 dy) {
 }
 
 void main() {
-    bool bare = vUv.x < -5.0;    // The back and sides of the plane carry no scan.
+    bool bare = vBare > 0.5;
     vec2 uv = uTiled ? vUv : fold(vUv);
     vec2 dx = dFdx(vUv), dy = dFdy(vUv);
     vec3 map = textureGrad(uNormal, uv, dx, dy).xyz * 2.0 - 1.0;

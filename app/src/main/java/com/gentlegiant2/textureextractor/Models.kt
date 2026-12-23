@@ -24,7 +24,7 @@ object Models {
     /** Texture position that marks a vertex as bare, without the scan on it. */
     private const val PLAIN = -10f
 
-    /** At 1x, one copy of the texture spans this many model units: one side of the cube. */
+    /** At 100%, the scan spans this many model units: one side of the cube. */
     const val SPAN = 1.56
 
     /** aspect: the texture's width over its height. */
@@ -38,13 +38,24 @@ object Models {
     private const val BALL = 1.05
     private const val NECK = 0.62
 
+    /** The texture position on a shape that shows the middle of the texture: the front, halfway up. */
+    fun center(index: Int, aspect: Double): Pair<Double, Double> = when (index) {
+        0 -> HALF to HALF
+        1 -> PI * BALL to PI * BALL / 2
+        2 -> SPAN / 2 to SPAN / aspect / 2
+        else -> PI * NECK to 2.75 / 2
+    }
+
     /**
      * How often the texture repeats per model unit going around a shape, given what was asked for. Where a shape closes
-     * on itself a whole number of repeats has to fit, and an even number when every second one is mirrored.
+     * on itself a whole number of repeats has to fit, and an even number when every second one is mirrored. A texture
+     * too big to go round even once (or twice, mirrored) is left as it is, with the join at the back.
      */
     fun around(index: Int, asked: Double, tiled: Boolean): Double {
         val length = 2 * PI * when (index) { 1 -> BALL; 3 -> NECK; else -> return asked }
-        val count = if (tiled) max(1, (length * asked).roundToInt()) else max(1, (length * asked / 2).roundToInt()) * 2
+        val copies = length * asked
+        if (copies < (if (tiled) 1 else 2)) return asked
+        val count = if (tiled) max(1, copies.roundToInt()) else max(1, (copies / 2).roundToInt()) * 2
         return count / length
     }
 
@@ -124,7 +135,7 @@ object Models {
     private fun sphere(): Mesh {
         val r = BALL
         return sheet(320, 200, 2 * PI * r, PI * r) { a, b ->
-            val t = 2 * PI * a
+            val t = 2 * PI * (a - 0.5)    // From the back round to the back.
             val p = PI * (b - 0.5)
             V(r * cos(p) * sin(t), r * sin(p), r * cos(p) * cos(t))
         }
@@ -144,7 +155,7 @@ object Models {
         }
         // Gentle twisted ribs, so light moves across it in an interesting way.
         fun wall(a: Double, b: Double, inset: Double): V {
-            val t = 2 * PI * a
+            val t = 2 * PI * (a - 0.5)    // From the back round to the back.
             val body = sin(PI * b.coerceIn(0.0, 1.0)).pow(2)
             val r = curve(w, b) * (1 + 0.035 * body * cos(9 * (t + 1.4 * b))) - inset
             return V(r * sin(t), curve(h, b), r * cos(t))
@@ -154,7 +165,7 @@ object Models {
         // The inside runs from the lip down, which keeps it facing the viewer.
         val inside = sheet(360, 60, around, 0.9) { a, b -> wall(a, 1 - 0.45 * b, 0.05 * minOf(1.0, b * 12)) }
         val base = sheet(120, 12, around, 0.4) { a, b ->
-            val t = 2 * PI * a
+            val t = 2 * PI * (a - 0.5)
             V(0.40 * b * sin(t), -1.15, 0.40 * b * cos(t))
         }
         return join(listOf(outside, inside, base))

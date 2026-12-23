@@ -96,8 +96,9 @@ class ModelActivity : Activity() {
         }
     }
 
+    /** span is how many times as wide as the scan the texture is: more than 1 for a seamless tile. */
     private class Maps(val color: Bitmap, val normal: Bitmap, val rough: Bitmap, val height: ByteBuffer, val hw: Int, val hh: Int,
-                       val aspect: Double, val liftPerWidth: Double, val tiled: Boolean)
+                       val aspect: Double, val liftPerWidth: Double, val span: Double, val tiled: Boolean)
 
     private lateinit var surface: GLSurfaceView
     private lateinit var note: TextView
@@ -295,12 +296,19 @@ class ModelActivity : Activity() {
 
     private fun materialPane() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        // 1x to 8x, with even steps in proportion, so small numbers can be set finely.
-        fun times(v: Int) = 2.0.pow(v / 100.0)
-        addView(Slider(context, "Repeat", 300, 0, { "%.1f×".format(times(it)) }) {
-            renderer.repeat = times(it).toFloat()
-            surface.requestRender()
+        addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label("Seamless tiling", 13f, Ui.DIM), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            seamlessChoice = Segmented(context, listOf("Off", "On"), height = 36) { setSeamless(it == 1) }
+            seamlessChoice.selected = if (seamless) 1 else 0
+            addView(seamlessChoice, LinearLayout.LayoutParams(dp(180), WRAP_CONTENT))
         })
+        // 10% to 1000% with even steps in proportion, and in the middle the scan at its own size.
+        fun size(v: Int) = 10.0.pow((v - 100) / 100.0)
+        addView(Slider(context, "Texture size", 200, 100, { "%.0f%%".format(size(it) * 100) }) {
+            renderer.zoom = size(it).toFloat()
+            surface.requestRender()
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
         // Relief at 100% and shine in the middle are what was measured.
         addView(Slider(context, "Relief", 300, 100, { "$it%" }) { renderer.depth = it / 100f; surface.requestRender() },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
@@ -316,13 +324,6 @@ class ModelActivity : Activity() {
             renderer.look = it
             surface.requestRender()
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
-        addView(LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(label("Seamless tiling", 13f, Ui.DIM), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            seamlessChoice = Segmented(context, listOf("Off", "On"), height = 36) { setSeamless(it == 1) }
-            seamlessChoice.selected = if (seamless) 1 else 0
-            addView(seamlessChoice, LinearLayout.LayoutParams(dp(180), WRAP_CONTENT))
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
     }
 
     /** The same setting as the Seamless button on the scan's screen. */
@@ -502,7 +503,7 @@ class ModelActivity : Activity() {
             height.position(0)
             // Real size: the scan distance and the lens give millimeters per pixel.
             val widthMm = map.width() * r.mmPerMapPixel
-            val m = Maps(color, normal, rough, height, w, h, area.width() / area.height().toDouble(), r.heightRangeMm / widthMm, r.tiled)
+            val m = Maps(color, normal, rough, height, w, h, area.width() / area.height().toDouble(), r.heightRangeMm / widthMm, area.width() / own.area().width().toDouble(), r.tiled)
             runOnUiThread { if (id == loading) { maps = m; rebuild() } }
         } catch (e: Exception) {
             runOnUiThread { if (id == loading) failed(tile, "Could not load the maps: ${e.message ?: e}") }
@@ -535,7 +536,7 @@ class ModelActivity : Activity() {
                 val fresh = uploaded !== m
                 uploaded = m
                 surface.queueEvent {
-                    if (fresh) renderer.setMaps(m.color, m.normal, m.rough, m.height, m.hw, m.hh, m.tiled)
+                    if (fresh) renderer.setMaps(m.color, m.normal, m.rough, m.height, m.hw, m.hh, m.span, m.tiled)
                     renderer.setMesh(mesh, index, m.aspect, m.liftPerWidth)
                 }
                 surface.requestRender()
@@ -558,8 +559,9 @@ class ModelActivity : Activity() {
         @Volatile var depth = 1f
         @Volatile var shine = 0f
         @Volatile var distance = 4.2f
-        /** How often the texture repeats, 1 being once across a side of the cube. */
-        @Volatile var repeat = 1f
+        /** How big the texture is shown, 1 being the scan once across a side of the cube. */
+        @Volatile var zoom = 1f
+        private var span = 1.0
         /** How far the surroundings are turned from where they start, in radians. */
         @Volatile var turnAround = 0f
         /** How far out of focus the background is, 0 to 1. */
@@ -637,8 +639,9 @@ class ModelActivity : Activity() {
         }
 
         /** A tile repeats as it is. Other scans are mirrored every second time, so their edges meet. */
-        fun setMaps(color: Bitmap, normal: Bitmap, rough: Bitmap, height: ByteBuffer, w: Int, h: Int, tile: Boolean) {
+        fun setMaps(color: Bitmap, normal: Bitmap, rough: Bitmap, height: ByteBuffer, w: Int, h: Int, wide: Double, tile: Boolean) {
             hasMaps = true
+            span = wide
             tiled = tile
             val wrap = if (tile) GL_REPEAT else GL_CLAMP_TO_EDGE
             // Kept, because Android may throw away everything on the graphics chip and ask for it again.
@@ -812,7 +815,9 @@ class ModelActivity : Activity() {
             Matrix.setLookAtM(view, 0, x, y, distance, x, y, 0f, 0f, 1f, 0f)
             Matrix.multiplyMM(both, 0, projection, 0, view, 0)
             // Repeats per model unit. Going around a sphere or vase they are rounded to fit.
-            val across = repeat / Models.SPAN
+            // A seamless tile is wider than the scan, and takes that much more room, so the surface keeps its size.
+            val copies = 1 / (zoom * span)    // Across a side of the cube.
+            val across = copies / Models.SPAN
             val up = across * shapeAspect
             val round = Models.around(shape, across, tiled)
             glUniformMatrix4fv(at("uViewProjection"), 1, false, both, 0)
@@ -829,8 +834,10 @@ class ModelActivity : Activity() {
             glUniform3f(at("uEye"), x, y, distance)
             glUniform1f(at("uDepth"), depth)
             glUniform1f(at("uShine"), shine)
-            // The mesh follows a blurrier copy of the heights the more often they repeat across it.
-            glUniform1f(at("uBlur"), (if (shape == PLANE) 0.5f else 2f) + log2(max(1f, repeat)))
+            val middle = Models.center(shape, shapeAspect)
+            glUniform2f(at("uCenter"), middle.first.toFloat(), middle.second.toFloat())
+            // The mesh follows a blurrier copy of the heights the more of them lie across it.
+            glUniform1f(at("uBlur"), max(0f, (if (shape == PLANE) 0.5f else 2f) + log2(copies.toFloat())))
             glUniform1i(at("uLook"), look)
             val tint = tune
             val rows = tint.matrix()

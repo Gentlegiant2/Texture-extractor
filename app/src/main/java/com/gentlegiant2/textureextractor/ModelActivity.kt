@@ -3,20 +3,21 @@ package com.gentlegiant2.textureextractor
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.Bitmap
-import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.opengl.GLES30.*
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.opengl.Matrix
 import android.os.Bundle
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.SeekBar
 import android.widget.TextView
 import java.io.File
 import java.nio.ByteBuffer
@@ -24,9 +25,14 @@ import java.nio.ByteOrder
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.concurrent.thread
+import kotlin.math.PI
 import kotlin.math.atan
 import kotlin.math.cos
+import kotlin.math.log2
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.tan
 
@@ -37,6 +43,7 @@ class ModelActivity : Activity() {
         const val TILED = "tiled"
         private const val PLANE = 2
         private const val SCENE = "scene"
+        private const val SOFT = "background_blur"
         /** The surroundings in assets/env, after the built in plain light. */
         private val SCENES = listOf("plain", "studio", "park", "sunset", "warehouse")
     }
@@ -53,10 +60,32 @@ class ModelActivity : Activity() {
         /** How far to turn it so the light starts out at the upper left, in radians. */
         val yaw = data.getFloat(148)
 
-        fun pixels(level: Int): ByteBuffer {
+        private fun start(level: Int): Int {
             var at = 152
             for (i in 0 until level) at += (width shr i) * (height shr i) * 4
-            return data.duplicate().order(ByteOrder.nativeOrder()).apply { position(at) }
+            return at
+        }
+
+        fun pixels(level: Int): ByteBuffer = data.duplicate().order(ByteOrder.nativeOrder()).apply { position(start(level)) }
+
+        /** The middle of a small level, for the button that picks this place. */
+        fun thumbnail(): Bitmap {
+            val level = min(3, levels - 1)
+            val w = width shr level
+            val h = height shr level
+            val b = Bitmap.createBitmap(h, h, Bitmap.Config.ARGB_8888)
+            for (y in 0 until h) for (x in 0 until h) {
+                // Three numbers of 9 bits share one exponent.
+                val v = data.getInt(start(level) + (y * w + (w - h) / 2 + x) * 4)
+                val scale = 2f.pow((v ushr 27) - 24) * 0.8f
+                fun tone(part: Int): Int {
+                    val c = part * scale
+                    val t = c * (2.51f * c + 0.03f) / (c * (2.43f * c + 0.59f) + 0.14f)
+                    return (t.coerceIn(0f, 1f).pow(1 / 2.2f) * 255).roundToInt()
+                }
+                b.setPixel(x, y, (0xff shl 24) or (tone(v and 511) shl 16) or (tone((v shr 9) and 511) shl 8) or tone((v shr 18) and 511))
+            }
+            return b
         }
     }
 
@@ -65,23 +94,31 @@ class ModelActivity : Activity() {
 
     private lateinit var surface: GLSurfaceView
     private lateinit var note: TextView
+    private lateinit var rotation: Slider
+    private lateinit var softness: Slider
     private val renderer by lazy {
         fun text(name: String) = assets.open(name).bufferedReader().use { it.readText() }
         Renderer(text("model.vert"), text("model.frag"), text("sky.vert"), text("sky.frag")) { problem ->
-            runOnUiThread { note.text = problem }
+            runOnUiThread { say(problem) }
         }
     }
     private var maps: Maps? = null
     private var shape = 1
-    private var repeat = 1
     private var building = 0
     private var moveLight = false
     private var scene = 0
-    private val shapeButtons = ArrayList<Button>()
+    /** Set while a slider is moved by the program, which must not count as a choice. */
+    private var syncing = false
+    private val chips = ArrayList<Pair<ImageView, TextView>>()
 
+    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val pad = (12 * resources.displayMetrics.density).toInt()
+        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        scene = prefs.getInt(SCENE, 0).coerceIn(0, SCENES.size - 1)
+        renderer.soft = prefs.getInt(SOFT, 35) / 100f
+        shape = savedInstanceState?.getInt("shape") ?: 1
+
         surface = object : GLSurfaceView(this) {
             private var x = 0f
             private var y = 0f
@@ -95,7 +132,6 @@ class ModelActivity : Activity() {
                 }
             })
 
-            @SuppressLint("ClickableViewAccessibility")
             override fun onTouchEvent(e: MotionEvent): Boolean {
                 pinch.onTouchEvent(e)
                 val count = e.pointerCount
@@ -110,7 +146,10 @@ class ModelActivity : Activity() {
                     val dy = (my - y) / width
                     // A finger left over after moving the view must not turn the shape.
                     if (count > 1) renderer.pan(dx, dy)
-                    else if (!two) { if (moveLight) renderer.aimLight(dx * 4, dy * 4) else renderer.turn(dx * 4, dy * 4) }
+                    else if (!two) {
+                        if (moveLight) { renderer.aimLight(dx * 4, dy * 4); showRotation() }
+                        else renderer.turn(dx * 4, dy * 4)
+                    }
                     requestRender()
                 }
                 fingers = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) 0 else count
@@ -125,78 +164,215 @@ class ModelActivity : Activity() {
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
         }
-        note = TextView(this).apply { textSize = 16f; setTextColor(Color.WHITE); setPadding(pad, pad, pad, pad); text = "Loading" }
+        note = label("Loading", 13f, medium = true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(Ui.GLASS, dp(18))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
 
-        val shapes = Models.NAMES.mapIndexed { i, name -> button(name) {
+        val shapes = Segmented(this, Models.NAMES, bright = true, fill = Ui.GLASS, height = 36, round = 22) { i ->
             // The plane has only one side to look at, so start with that side towards the light.
             if ((i == PLANE) != (shape == PLANE)) if (i == PLANE) renderer.face(15f, -28f) else renderer.face(25f, 35f)
             shape = i
             renderer.recenter()
             rebuild()
-        }.also { shapeButtons += it } }
-        val look = button("Look: textured") {}.apply {
-            setOnClickListener {
-                renderer.look = (renderer.look + 1) % 3
-                text = "Look: " + listOf("textured", "plain", "normals")[renderer.look]
-                surface.requestRender()
+        }
+        shapes.selected = shape
+        if (shape == PLANE) renderer.face(15f, -28f)
+        val overlay = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), 0)
+            addView(iconButton(R.drawable.ic_back, "Back", Ui.GLASS) { finish() }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            addView(shapes, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
+            clearOfBars(bottom = false)
+        }
+        val view3d = FrameLayout(this).apply {
+            addView(surface, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+            addView(note, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                .apply { setMargins(dp(16), 0, dp(16), dp(36)) })
+        }
+
+        val material = materialPane()
+        val lighting = lightingPane()
+        val panes = FrameLayout(this).apply {
+            addView(material)
+            // Hidden but still measured, so that switching does not resize the 3D view.
+            addView(lighting)
+            lighting.visibility = View.INVISIBLE
+        }
+        val tabs = LinearLayout(this)
+        val tabViews = ArrayList<Pair<TextView, View>>()
+        fun choose(tab: Int) {
+            for ((i, t) in tabViews.withIndex()) {
+                t.first.setTextColor(if (i == tab) Ui.TEXT else Ui.DIM)
+                t.first.isSelected = i == tab
+                t.second.visibility = if (i == tab) View.VISIBLE else View.INVISIBLE
             }
+            material.visibility = if (tab == 0) View.VISIBLE else View.INVISIBLE
+            lighting.visibility = if (tab == 1) View.VISIBLE else View.INVISIBLE
         }
-        val drag = button("Drag: turn") {}.apply {
-            setOnClickListener { moveLight = !moveLight; text = if (moveLight) "Drag: light" else "Drag: turn" }
+        for ((i, name) in listOf("Material", "Lighting").withIndex()) {
+            val text = label(name, 14f, medium = true).apply { gravity = Gravity.CENTER }
+            val line = View(this).apply { background = rounded(Ui.ACCENT, dp(1)) }
+            tabViews += text to line
+            tabs.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = pressable(null, dp(8))
+                isClickable = true
+                isFocusable = true
+                addView(text, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)))
+                addView(line, LinearLayout.LayoutParams(MATCH_PARENT, dp(2)))
+                setOnClickListener { choose(i) }
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(24) })
         }
-        val times = button("Repeat: 1x") {}.apply {
-            setOnClickListener { repeat = if (repeat == 4) 1 else repeat * 2; text = "Repeat: ${repeat}x"; rebuild() }
-        }
-        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
-        scene = prefs.getInt(SCENE, 0).coerceIn(0, SCENES.size - 1)
-        val around = button("Scene: ${SCENES[scene]}") {}.apply {
-            setOnClickListener {
-                scene = (scene + 1) % SCENES.size
-                prefs.edit().putInt(SCENE, scene).apply()
-                text = "Scene: ${SCENES[scene]}"
-                surround()
+        choose(savedInstanceState?.getInt("tab") ?: 0)
+        currentTab = { if (tabViews[1].first.isSelected) 1 else 0 }
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Ui.SURFACE)
+                val r = dp(24).toFloat()
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                setStroke(dp(1), Ui.RAISED)
             }
+            setPadding(dp(20), dp(6), dp(20), dp(12))
+            addView(tabs)
+            addView(View(context).apply { setBackgroundColor(Ui.RAISED) }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1)))
+            addView(panes, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
+            clearOfBars(top = false)
         }
-        surround()
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
-            setBackgroundColor(0xff17171a.toInt())
-            addView(FrameLayout(context).apply {
-                addView(surface, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-                addView(note, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            // Relief at 100% and shine in the middle are what was measured.
-            addView(slider("Relief", 300, 100, { "$it%" }) { renderer.depth = it / 100f })
-            addView(slider("Shine", 100, 50, { if (it == 50) "as scanned" else "%+d".format(it * 2 - 100) }) { renderer.shine = (it - 50) / 50f })
-            for (row in listOf(shapes, listOf(look, drag, times, around))) addView(LinearLayout(context).apply {
-                for (b in row) addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            setBackgroundColor(Ui.BG)
+            addView(view3d, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            // The sheet's round corners lie over the 3D view.
+            addView(sheet, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = -dp(24) })
         })
+        surround()
+        pickScene(scene)
         load()
     }
 
-    private fun button(label: String, action: () -> Unit) = Button(this).apply {
-        text = label
-        textSize = 13f
-        setOnClickListener { action() }
+    private var currentTab: () -> Int = { 0 }
+
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        out.putInt("shape", shape)
+        out.putInt("tab", currentTab())
     }
 
-    private fun slider(name: String, top: Int, start: Int, show: (Int) -> String, set: (Int) -> Unit) = LinearLayout(this).apply {
-        val pad = (12 * resources.displayMetrics.density).toInt()
-        setPadding(pad, pad / 2, pad, pad / 2)
-        val label = TextView(context).apply { setTextColor(Color.WHITE); text = "$name ${show(start)}" }
-        addView(label, LinearLayout.LayoutParams(pad * 8, WRAP_CONTENT))
-        addView(SeekBar(context).apply {
-            max = top
-            progress = start
-            set(start)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar, v: Int, user: Boolean) { set(v); label.text = "$name ${show(v)}"; surface.requestRender() }
-                override fun onStartTrackingTouch(s: SeekBar) {}
-                override fun onStopTrackingTouch(s: SeekBar) {}
-            })
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+    private fun materialPane() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        // 1x to 8x, with even steps in proportion, so small numbers can be set finely.
+        fun times(v: Int) = 2.0.pow(v / 100.0)
+        addView(Slider(context, "Repeat", 300, 0, { "%.1f×".format(times(it)) }) {
+            renderer.repeat = times(it).toFloat()
+            surface.requestRender()
+        })
+        // Relief at 100% and shine in the middle are what was measured.
+        addView(Slider(context, "Relief", 300, 100, { "$it%" }) { renderer.depth = it / 100f; surface.requestRender() },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        addView(Slider(context, "Shine", 100, 50, { if (it == 50) "As scanned" else "%+d".format(it * 2 - 100) }) {
+            renderer.shine = (it - 50) / 50f
+            surface.requestRender()
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        addView(Segmented(context, listOf("Textured", "Clay", "Normals")) {
+            renderer.look = it
+            surface.requestRender()
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
+    }
+
+    private fun lightingPane() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(LinearLayout(context).apply {
+            for ((i, name) in SCENES.withIndex()) {
+                val picture = ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    roundCorners(dp(26))
+                    if (i == 0) background = GradientDrawable().apply {
+                        gradientType = GradientDrawable.RADIAL_GRADIENT
+                        colors = intArrayOf(0xff8a93a3.toInt(), 0xff23262c.toInt())
+                        gradientRadius = dp(40).toFloat()
+                        setGradientCenter(0.35f, 0.3f)
+                        cornerRadius = dp(26).toFloat()
+                    }
+                }
+                val caption = label(name.replaceFirstChar { it.uppercase() }, 11f, Ui.DIM, medium = true).apply { gravity = Gravity.CENTER }
+                chips += picture to caption
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    background = pressable(null, dp(12))
+                    isClickable = true
+                    isFocusable = true
+                    addView(picture, LinearLayout.LayoutParams(dp(52), dp(52)))
+                    addView(caption, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+                    setOnClickListener {
+                        if (scene == i) return@setOnClickListener
+                        scene = i
+                        getSharedPreferences("settings", MODE_PRIVATE).edit().putInt(SCENE, i).apply()
+                        renderer.turnAround = 0f
+                        surround()
+                        pickScene(i)
+                    }
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            }
+        })
+        rotation = Slider(context, "Rotate surroundings", 360, 0, { "$it°" }) {
+            if (!syncing) {
+                renderer.turnAround = (it * PI / 180).toFloat()
+                surface.requestRender()
+            }
+        }
+        addView(rotation, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        softness = Slider(context, "Background blur", 100, (renderer.soft * 100).roundToInt(), { "$it%" }) {
+            renderer.soft = it / 100f
+            getSharedPreferences("settings", MODE_PRIVATE).edit().putInt(SOFT, it).apply()
+            surface.requestRender()
+        }
+        addView(softness, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label("One finger moves", 13f, Ui.DIM), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(Segmented(context, listOf("Object", "Light"), height = 36) { moveLight = it == 1 },
+                LinearLayout.LayoutParams(dp(180), WRAP_CONTENT))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        // Small pictures of the places.
+        thread {
+            for (i in 1 until SCENES.size) {
+                val b = try { Surrounding(assets.open("env/${SCENES[i]}.env").use { it.readBytes() }).thumbnail() } catch (e: Exception) { continue }
+                runOnUiThread { chips[i].first.setImageBitmap(b) }
+            }
+        }
+    }
+
+    /** Marks the chosen place. The plain light has nothing to turn or blur. */
+    private fun pickScene(i: Int) {
+        for ((k, chip) in chips.withIndex()) {
+            val (picture, caption) = chip
+            picture.foreground = if (k == i) GradientDrawable().apply { this.shape = GradientDrawable.OVAL; setStroke(dp(2), Ui.ACCENT) } else null
+            caption.setTextColor(if (k == i) Ui.ACCENT else Ui.DIM)
+            (picture.parent as View).isSelected = k == i
+        }
+        rotation.active(i != 0)
+        softness.active(i != 0)
+        showRotation()
+    }
+
+    /** Dragging the light turns the surroundings too, so the slider follows. */
+    private fun showRotation() {
+        syncing = true
+        val degrees = Math.toDegrees(renderer.turnAround.toDouble())
+        rotation.progress = ((degrees % 360 + 360) % 360).roundToInt()
+        syncing = false
+    }
+
+    private fun say(problem: String) {
+        note.animate().cancel()
+        note.alpha = 1f
+        note.text = problem
     }
 
     /** Hands the chosen surrounding to the drawing thread. The files are small enough to read right here. */
@@ -204,7 +380,7 @@ class ModelActivity : Activity() {
         val room = try {
             if (scene == 0) null else Surrounding(assets.open("env/${SCENES[scene]}.env").use { it.readBytes() })
         } catch (e: Exception) {
-            note.text = "Could not load the scene: ${e.message ?: e}"
+            say("Could not load the scene: ${e.message ?: e}")
             return
         }
         surface.queueEvent { renderer.setSurrounding(room) }
@@ -214,22 +390,26 @@ class ModelActivity : Activity() {
     private fun load() = thread {
         try {
             val r = ScanResult(File(intent.getStringExtra(ResultActivity.DIR)!!), intent.getBooleanExtra(TILED, false))
-            val area = r.area(ScanResult.cropOn(this))
+            val area = r.area()
             val map = r.onMap(area)
             val color = r.texture(r.colorFile, area, 4096)
             val normal = r.texture(r.normalFile, map, 4096)
             val rough = r.texture(r.roughFile, map, 2048)
             // Heights only move the mesh, so a small averaged copy is enough. Row 0 is the bottom.
             val step = max(1, (max(map.width(), map.height()) + 1023) / 1024)
-            val w = map.width() / step
-            val h = map.height() / step
+            val w = max(1, map.width() / step)
+            val h = max(1, map.height() / step)
             val source = r.heights()
             val height = ByteBuffer.allocateDirect(w * h)
             for (y in h - 1 downTo 0) for (x in 0 until w) {
                 var sum = 0L
-                for (j in 0 until step) for (i in 0 until step)
+                var n = 0
+                for (j in 0 until step) for (i in 0 until step) {
+                    if (x * step + i >= map.width() || y * step + j >= map.height()) continue
                     sum += source.get((map.top + y * step + j) * r.mapWidth + map.left + x * step + i).toInt() and 0xffff
-                height.put((sum / (step * step) / 257).toByte())
+                    n++
+                }
+                height.put((sum / max(1, n) / 257).toByte())
             }
             height.position(0)
             // Real size: the scan distance and the lens give millimeters per pixel.
@@ -237,29 +417,27 @@ class ModelActivity : Activity() {
             val m = Maps(color, normal, rough, height, w, h, area.width() / area.height().toDouble(), r.heightRangeMm / widthMm, r.tiled)
             runOnUiThread { maps = m; rebuild() }
         } catch (e: Exception) {
-            runOnUiThread { note.text = "Could not load the maps: ${e.message ?: e}" }
+            runOnUiThread { say("Could not load the maps: ${e.message ?: e}") }
         } catch (e: OutOfMemoryError) {
-            runOnUiThread { note.text = "Not enough memory. Close other apps and try again" }
+            runOnUiThread { say("Not enough memory. Close other apps and try again") }
         }
     }
 
     private fun rebuild() {
         val m = maps ?: return
-        shapeButtons.forEachIndexed { i, b -> b.isSelected = i == shape; b.alpha = if (i == shape) 1f else 0.6f }
         val id = ++building
         val index = shape
-        val copies = repeat
-        // At 1x, one copy of the texture spans one side of the cube.
-        val across = repeat / 1.56
-        val up = across * m.aspect
         thread {
-            val mesh = Models.build(index, across, up, copies)
+            val mesh = Models.build(index, m.aspect)
             runOnUiThread {
                 if (id != building) return@runOnUiThread
-                note.text = "Drag to turn, pinch to zoom, two fingers to move"
+                if (note.text == "Loading") {
+                    say("Drag to turn · pinch to zoom · two fingers to move")
+                    note.animate().alpha(0f).setStartDelay(3500).setDuration(600)
+                }
                 surface.queueEvent {
                     if (!renderer.hasMaps) renderer.setMaps(m.color, m.normal, m.rough, m.height, m.hw, m.hh, m.tiled)
-                    renderer.setMesh(mesh, across.toFloat(), up.toFloat(), (m.liftPerWidth / across).toFloat(), if (index == PLANE) 0.5f else 2f)
+                    renderer.setMesh(mesh, index, m.aspect, m.liftPerWidth)
                 }
                 surface.requestRender()
             }
@@ -276,6 +454,12 @@ class ModelActivity : Activity() {
         @Volatile var depth = 1f
         @Volatile var shine = 0f
         @Volatile var distance = 4.2f
+        /** How often the texture repeats, 1 being once across a side of the cube. */
+        @Volatile var repeat = 1f
+        /** How far the surroundings are turned from where they start, in radians. */
+        @Volatile var turnAround = 0f
+        /** How far out of focus the background is, 0 to 1. */
+        @Volatile var soft = 0.35f
         var hasMaps = false; private set
         private var tiled = false
 
@@ -286,7 +470,6 @@ class ModelActivity : Activity() {
         private var panX = 0f
         private var panY = 0f
         private var room: Surrounding? = null
-        private var yaw = 0f
         private var sky = 0
         private var envTexture = 0
         private var program = 0
@@ -294,10 +477,9 @@ class ModelActivity : Activity() {
         private val buffers = IntArray(2)
         private var count = 0
         private var aspect = 1f
-        private var across = 1f
-        private var up = 1f
-        private var lift = 0f
-        private var blur = 2f
+        private var shape = 1
+        private var shapeAspect = 1.0
+        private var liftPerWidth = 0.0
         private var pendingMesh: (() -> Unit)? = null
         private var pendingMaps: (() -> Unit)? = null
         private val names = HashMap<String, Int>()
@@ -332,7 +514,7 @@ class ModelActivity : Activity() {
 
         /** In a surrounding, dragging the light turns everything around the shape. */
         @Synchronized fun aimLight(dx: Float, dy: Float) {
-            if (room != null) { yaw -= dx; return }
+            if (room != null) { turnAround -= dx; return }
             lightX = (lightX + dx).coerceIn(-1.5f, 1.5f)
             lightY = (lightY - dy).coerceIn(-1.5f, 1.5f)
         }
@@ -373,7 +555,7 @@ class ModelActivity : Activity() {
         }
 
         fun setSurrounding(next: Surrounding?) {
-            synchronized(this) { room = next; if (next != null) yaw = next.yaw }
+            synchronized(this) { room = next }
             upload()
         }
 
@@ -391,11 +573,10 @@ class ModelActivity : Activity() {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, r.levels - 1)
         }
 
-        fun setMesh(mesh: Mesh, across: Float, up: Float, lift: Float, blur: Float) {
-            this.blur = blur
-            this.across = across
-            this.up = up
-            this.lift = lift
+        fun setMesh(mesh: Mesh, index: Int, textureAspect: Double, lift: Double) {
+            shape = index
+            shapeAspect = textureAspect
+            liftPerWidth = lift
             val v = ByteBuffer.allocateDirect(mesh.vertices.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(mesh.vertices); position(0) }
             val n = ByteBuffer.allocateDirect(mesh.indices.size * 4).order(ByteOrder.nativeOrder()).asIntBuffer().apply { put(mesh.indices); position(0) }
             pendingMesh = {
@@ -483,6 +664,7 @@ class ModelActivity : Activity() {
                 x = panX
                 y = panY
                 for (i in 0..8) turned[i] = turn[i / 3 * 4 + i % 3]
+                val yaw = (around?.yaw ?: 0f) + turnAround
                 val c = cos(yaw)
                 val s = sin(yaw)
                 floatArrayOf(c, 0f, -s, 0f, 1f, 0f, s, 0f, c).copyInto(spin)
@@ -502,6 +684,7 @@ class ModelActivity : Activity() {
                 glUniform2f(glGetUniformLocation(sky, "uSpread"), half * max(1f, aspect), half * max(1f, 1 / aspect))
                 glUniformMatrix3fv(glGetUniformLocation(sky, "uEnvTurn"), 1, false, spin, 0)
                 glUniform1i(glGetUniformLocation(sky, "uEnv"), 4)
+                glUniform1f(glGetUniformLocation(sky, "uSoft"), soft)
                 glDrawArrays(GL_TRIANGLES, 0, 3)
                 glEnable(GL_DEPTH_TEST)
             }
@@ -509,6 +692,10 @@ class ModelActivity : Activity() {
             Matrix.perspectiveM(projection, 0, fov.toFloat(), aspect, 0.1f, 30f)
             Matrix.setLookAtM(view, 0, x, y, distance, x, y, 0f, 0f, 1f, 0f)
             Matrix.multiplyMM(both, 0, projection, 0, view, 0)
+            // Repeats per model unit. Going around a sphere or vase they are rounded to fit.
+            val across = repeat / Models.SPAN
+            val up = across * shapeAspect
+            val round = Models.around(shape, across, tiled)
             glUniformMatrix4fv(at("uViewProjection"), 1, false, both, 0)
             glUniformMatrix3fv(at("uTurn"), 1, false, turned, 0)
             glUniform3fv(at("uLight"), 1, light, 0)
@@ -517,12 +704,14 @@ class ModelActivity : Activity() {
             glUniformMatrix3fv(at("uEnvTurn"), 1, false, spin, 0)
             if (around != null) glUniform3fv(at("uSH"), 9, around.matte, 0)
             glUniform1i(at("uEnv"), 4)
-            glUniform2f(at("uRepeat"), across, up)
-            glUniform1f(at("uLift"), lift * depth)
+            glUniform2f(at("uRepeat"), round.toFloat(), up.toFloat())
+            // Relief shrinks together with the picture.
+            glUniform1f(at("uLift"), (liftPerWidth / across).toFloat() * depth)
             glUniform3f(at("uEye"), x, y, distance)
             glUniform1f(at("uDepth"), depth)
             glUniform1f(at("uShine"), shine)
-            glUniform1f(at("uBlur"), blur)
+            // The mesh follows a blurrier copy of the heights the more often they repeat across it.
+            glUniform1f(at("uBlur"), (if (shape == PLANE) 0.5f else 2f) + log2(max(1f, repeat)))
             glUniform1i(at("uLook"), look)
             glUniform1i(at("uTiled"), if (tiled) 1 else 0)
             glUniform1i(at("uColor"), 0)

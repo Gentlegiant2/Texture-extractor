@@ -1,6 +1,5 @@
 package com.gentlegiant2.textureextractor
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
@@ -13,6 +12,7 @@ import java.nio.ByteOrder
 import java.nio.ShortBuffer
 import java.nio.channels.FileChannel
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /** A finished merge on disk: its sizes, its crop and its maps. With tiled, the seamless copy of them (see Seamless). */
 class ScanResult(val dir: File, val tiled: Boolean = false) {
@@ -41,11 +41,31 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
     val frames = o.getInt("frames_used")
     val seconds = o.getInt("seconds")
     val full = Rect(0, 0, width, height)
-    val crop: Rect = o.getJSONArray("crop").let { a ->
+    /** The area the merge picked by itself (smart crop). */
+    val auto: Rect = o.getJSONArray("crop").let { a ->
         Rect(a.getInt(0), a.getInt(1), a.getInt(0) + a.getInt(2), a.getInt(1) + a.getInt(3)).apply { if (!intersect(full) || width() < 16 || height() < 16) set(full) }
     }
 
-    fun area(cropped: Boolean) = Rect(if (cropped) crop else full)
+    /** The area chosen by hand on the crop screen, if any. Kept as fractions, so it survives a new merge. */
+    private val custom: Rect? = if (tiled) null else try {
+        val c = JSONObject(File(dir, CROP_FILE).readText())
+        Rect((c.getDouble("left") * width).roundToInt(), (c.getDouble("top") * height).roundToInt(),
+            (c.getDouble("right") * width).roundToInt(), (c.getDouble("bottom") * height).roundToInt())
+            .takeIf { it.intersect(full) && it.width() >= 16 && it.height() >= 16 }
+    } catch (e: Exception) { null }
+
+    /** The part of the scan that is the texture. A tile is already cut, so all of it is used. */
+    fun area() = Rect(if (tiled) full else custom ?: auto)
+
+    /** Remembers a new area. Choosing the automatic one goes back to following the merge. */
+    fun setArea(r: Rect) {
+        File(dir, CARD_FILE).delete()   // The library's picture of the old area.
+        val file = File(dir, CROP_FILE)
+        if (r == auto) file.delete()
+        else file.writeText(JSONObject()
+            .put("left", r.left / width.toDouble()).put("top", r.top / height.toDouble())
+            .put("right", r.right / width.toDouble()).put("bottom", r.bottom / height.toDouble()).toString())
+    }
 
     /** The same area in the smaller normal and height maps. */
     fun onMap(r: Rect): Rect {
@@ -119,9 +139,7 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
     }
 
     companion object {
-        private const val CROP = "smart_crop"
-        private fun prefs(c: Context) = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
-        fun cropOn(c: Context) = prefs(c).getBoolean(CROP, true)
-        fun setCrop(c: Context, on: Boolean) = prefs(c).edit().putBoolean(CROP, on).apply()
+        const val CROP_FILE = "crop.json"
+        const val CARD_FILE = "card.jpg"
     }
 }

@@ -3,6 +3,7 @@ package com.gentlegiant2.textureextractor
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -13,7 +14,7 @@ import kotlin.math.sqrt
  * Each vertex is position (3), normal (3), tangent (4) and texture position (2).
  * The sign of the fourth tangent number gives the bitangent's direction, and its size how far relief may move the
  * vertex: near 0 on the cube's edges, so its faces stay joined. Texture positions are in model
- * units, rounded where a shape closes on itself so that a whole number of mirrored repeats fits around it.
+ * units, so the mesh does not depend on how often the texture repeats.
  */
 class Mesh(val vertices: FloatArray, val indices: IntArray)
 
@@ -23,12 +24,28 @@ object Models {
     /** Texture position that marks a vertex as bare, without the scan on it. */
     private const val PLAIN = -10f
 
-    /** repeatU and repeatV: how often the texture repeats per model unit. copies: the repeat setting itself. */
-    fun build(index: Int, repeatU: Double, repeatV: Double, copies: Int): Mesh = when (index) {
+    /** At 1x, one copy of the texture spans this many model units: one side of the cube. */
+    const val SPAN = 1.56
+
+    /** aspect: the texture's width over its height. */
+    fun build(index: Int, aspect: Double): Mesh = when (index) {
         0 -> cube()
-        1 -> sphere(repeatU, repeatV)
-        2 -> plane(repeatU, repeatV, copies)
-        else -> vase(repeatU, repeatV)
+        1 -> sphere()
+        2 -> plane(aspect)
+        else -> vase()
+    }
+
+    private const val BALL = 1.05
+    private const val NECK = 0.62
+
+    /**
+     * How often the texture repeats per model unit going around a shape, given what was asked for. Where a shape closes
+     * on itself a whole number of repeats has to fit, and an even number when every second one is mirrored.
+     */
+    fun around(index: Int, asked: Double, tiled: Boolean): Double {
+        val length = 2 * PI * when (index) { 1 -> BALL; 3 -> NECK; else -> return asked }
+        val count = if (tiled) max(1, (length * asked).roundToInt()) else max(1, (length * asked / 2).roundToInt()) * 2
+        return count / length
     }
 
     private class V(val x: Double, val y: Double, val z: Double) {
@@ -39,10 +56,6 @@ object Models {
         infix fun cross(o: V) = V(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x)
         fun unit(): V { val l = sqrt(this dot this); return if (l < 1e-12) V(0.0, 1.0, 0.0) else this * (1 / l) }
     }
-
-    /** Stretches a closed length slightly so an even number of repeats fits, because repeats alternate mirrored. */
-    private fun close(length: Double, repeat: Double): Double =
-        max(1, (length * repeat / 2).roundToInt()) * 2 / repeat
 
     /** Turns a surface function into a mesh. u runs right and v runs up, seen from outside. */
     private fun sheet(nu: Int, nv: Int, lengthU: Double, lengthV: Double, lift: (Double, Double) -> Double = { _, _ -> 1.0 },
@@ -108,16 +121,16 @@ object Models {
         })
     }
 
-    private fun sphere(ru: Double, rv: Double): Mesh {
-        val r = 1.05
-        return sheet(320, 200, close(2 * PI * r, ru), PI * r) { a, b ->
+    private fun sphere(): Mesh {
+        val r = BALL
+        return sheet(320, 200, 2 * PI * r, PI * r) { a, b ->
             val t = 2 * PI * a
             val p = PI * (b - 0.5)
             V(r * cos(p) * sin(t), r * sin(p), r * cos(p) * cos(t))
         }
     }
 
-    private fun vase(ru: Double, rv: Double): Mesh {
+    private fun vase(): Mesh {
         // Outline from the bottom to the lip, as height and radius.
         val h = doubleArrayOf(-1.15, -1.12, -0.85, -0.35, 0.15, 0.55, 0.85, 1.05, 1.15)
         val w = doubleArrayOf(0.40, 0.46, 0.62, 0.80, 0.72, 0.46, 0.33, 0.38, 0.50)
@@ -136,7 +149,7 @@ object Models {
             val r = curve(w, b) * (1 + 0.035 * body * cos(9 * (t + 1.4 * b))) - inset
             return V(r * sin(t), curve(h, b), r * cos(t))
         }
-        val around = close(2 * PI * 0.62, ru)
+        val around = 2 * PI * NECK
         val outside = sheet(360, 240, around, 2.75) { a, b -> wall(a, b, 0.0) }
         // The inside runs from the lip down, which keeps it facing the viewer.
         val inside = sheet(360, 60, around, 0.9) { a, b -> wall(a, 1 - 0.45 * b, 0.05 * minOf(1.0, b * 12)) }
@@ -148,18 +161,17 @@ object Models {
     }
 
     /** The scan as a flat panel in its own proportions, with a plain back. */
-    private fun plane(ru: Double, rv: Double, copies: Int): Mesh {
+    private fun plane(aspect: Double): Mesh {
         val long = 2.1
-        val w = 1 / ru
-        val h = 1 / rv
-        val x = long / 2 * w / max(w, h)
-        val y = long / 2 * h / max(w, h)
-        // The panel does not grow with more repeats, so its relief has to shrink with the picture.
-        val size = 2 * x * ru / copies
+        val x = long / 2 * min(1.0, aspect)
+        val y = long / 2 * min(1.0, 1 / aspect)
+        // The panel does not grow with more repeats, so its relief shrinks along with the picture on it.
+        val size = 2 * x / SPAN
         val nu = (420 * x / (long / 2)).roundToInt().coerceAtLeast(40)
         val nv = (420 * y / (long / 2)).roundToInt().coerceAtLeast(40)
         // Relief settles down at the very edge, so the front stays joined to the sides.
-        val front = sheet(nu, nv, copies * w, copies * h, { a, b -> size * (minOf(a, 1 - a, b, 1 - b) * 40).coerceAtMost(1.0) }) { a, b ->
+        // Exactly as many copies across the panel as the repeat setting says.
+        val front = sheet(nu, nv, SPAN, SPAN / aspect, { a, b -> size * (minOf(a, 1 - a, b, 1 - b) * 40).coerceAtMost(1.0) }) { a, b ->
             V((2 * a - 1) * x, (2 * b - 1) * y, 0.0)
         }
         val z = 0.05

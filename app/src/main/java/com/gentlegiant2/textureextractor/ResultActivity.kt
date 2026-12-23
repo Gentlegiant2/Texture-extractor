@@ -2,26 +2,27 @@ package com.gentlegiant2.textureextractor
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -34,72 +35,70 @@ class ResultActivity : Activity() {
     companion object {
         const val DIR = "dir"
         const val TITLE = "title"
-        private val MAPS = listOf("Color", "Normal", "Height", "Roughness")
+        private val MAPS = listOf("Color", "Normal", "Height", "Rough")
     }
 
     private lateinit var dir: File
-    private lateinit var info: TextView
-    private lateinit var stage: FrameLayout
-    private lateinit var mapButton: Button
-    private lateinit var cropButton: Button
-    private lateinit var seamlessButton: Button
-    private lateinit var compare: Button
-    private lateinit var model: Button
-    private lateinit var save: Button
-    private lateinit var again: Button
-    private lateinit var export: Button
-    private lateinit var strength: Button
+    private lateinit var subtitle: TextView
+    private lateinit var holder: FrameLayout
+    private lateinit var message: TextView
+    private lateinit var bar: ProgressBar
+    private lateinit var retry: View
+    private lateinit var compare: TextView
+    private lateinit var notice: TextView
+    private lateinit var maps: Segmented
+    private lateinit var cropTool: Tool
+    private lateinit var seamlessTool: Tool
+    private lateinit var modelTool: Tool
+    private lateinit var saveTool: Tool
     private val ticker = Handler(Looper.getMainLooper())
     private var viewer: CompareView? = null
     private var result: ScanResult? = null    // The scan's own maps
     private var shown: ScanResult? = null     // The ones on screen: the same, or the seamless tile
+    private var shownArea: Rect? = null       // The part of the scan that was on screen
     private var seamless = false
-    private var waiting = false
+    private var waiting = false               // For a merge
+    private var working = false               // On the tile or the normal map
+    private var saving = false
     private var map = 0
-    private var crop = true
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         dir = File(intent.getStringExtra(DIR)!!)
-        crop = ScanResult.cropOn(this)
         seamless = Seamless.on(this)
-        val pad = (12 * resources.displayMetrics.density).toInt()
+        map = savedInstanceState?.getInt("map") ?: 0
 
-        info = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setPadding(pad, pad, pad, pad)
+        subtitle = label("", 12f, Ui.DIM).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        val header = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            addView(iconButton(R.drawable.ic_back, "Back") { finish() }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(8), 0, dp(8), 0)
+                addView(label(intent.getStringExtra(TITLE) ?: "", 16f, medium = true))
+                addView(subtitle)
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(iconButton(R.drawable.ic_more_vert, "More") { menu() }, LinearLayout.LayoutParams(dp(44), dp(44)))
         }
-        stage = FrameLayout(this)
-        mapButton = button("") {
-            map = (map + 1) % MAPS.size
-            labels()
-            if (shown?.tiled == true) viewer?.forget(repeated())
-            viewer?.index = picture()
+
+        message = label("", 14f, Ui.DIM).apply { gravity = Gravity.CENTER; setLineSpacing(0f, 1.3f) }
+        bar = progressLine()
+        retry = pill("Try again", Ui.RAISED, Ui.TEXT) { begin() }
+        val middle = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(40), 0, dp(40), 0)
+            addView(message)
+            addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, dp(6)).apply { topMargin = dp(16) })
+            addView(retry, LinearLayout.LayoutParams(WRAP_CONTENT, dp(48)).apply { topMargin = dp(16) })
         }
-        cropButton = button("") {
-            crop = !crop
-            ScanResult.setCrop(this, crop)
-            labels()
-            if (seamless) show()   // The tile has to be cut again.
-            else {
-                result?.let { viewer?.bounds = it.area(crop) }
-                viewer?.forget(files() + 1)   // The height picture's contrast depends on the area.
-            }
-        }
-        seamlessButton = button("") {
-            seamless = !seamless
-            Seamless.set(this, seamless)
-            labels()
-            show()
-        }
-        model = button("View in 3D") {
-            startActivity(Intent(this, ModelActivity::class.java).putExtra(DIR, dir.path)
-                .putExtra(ModelActivity.TILED, shown?.tiled == true))
-        }
-        compare = button("Hold: unmerged") {}.apply {
+        compare = label("", 13f, medium = true).apply {
+            background = pressable(rounded(Ui.GLASS, dp(22)), dp(22))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            isClickable = true
             setOnTouchListener { v, e ->
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> { viewer?.index = if (shown?.tiled == true) repeated() else 1; v.isPressed = true }
@@ -108,28 +107,75 @@ class ResultActivity : Activity() {
                 true
             }
         }
-        save = button("Save to gallery") { saveToGallery() }
-        again = button("Merge again") { begin() }
-        export = button("Export test data") { startExport() }
-        strength = button("") { changeStrength() }
+        notice = label("", 13f, medium = true).apply {
+            background = rounded(Ui.GLASS, dp(18))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            visibility = View.GONE
+        }
+        holder = FrameLayout(this)
+        val stage = FrameLayout(this).apply {
+            addView(holder, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(middle, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+            addView(compare, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END)
+                .apply { setMargins(0, 0, dp(12), dp(12)) })
+            addView(notice, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                .apply { topMargin = dp(12) })
+        }
+
+        maps = Segmented(this, MAPS, bright = true, fill = Ui.SURFACE, height = 40) {
+            map = it
+            if (shown?.tiled == true) viewer?.forget(repeated())
+            viewer?.index = picture()
+        }
+        maps.selected = map
+        cropTool = Tool(this, R.drawable.ic_crop, "Crop") {
+            startActivity(Intent(this, CropActivity::class.java).putExtra(DIR, dir.path))
+        }
+        seamlessTool = Tool(this, R.drawable.ic_seamless, "Seamless") {
+            seamless = !seamless
+            Seamless.set(this, seamless)
+            labels()
+            show()
+        }
+        modelTool = Tool(this, R.drawable.ic_cube, "3D view") {
+            startActivity(Intent(this, ModelActivity::class.java).putExtra(DIR, dir.path)
+                .putExtra(ModelActivity.TILED, shown?.tiled == true))
+        }
+        saveTool = Tool(this, R.drawable.ic_save, "Save") { saveToGallery() }
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(10))
+            addView(maps)
+            addView(LinearLayout(context).apply {
+                for (t in listOf(cropTool, seamlessTool, modelTool, saveTool)) addView(t, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        }
+
         labels()
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
-            setBackgroundColor(Color.BLACK)
-            addView(info, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            setBackgroundColor(Ui.BG)
+            addView(header)
             addView(stage, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            for (row in listOf(listOf(mapButton, cropButton, seamlessButton), listOf(model, compare), listOf(strength, save), listOf(again, export)))
-                addView(LinearLayout(context).apply {
-                    for (b in row) addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(footer)
+            clearOfBars()
         })
+        if (ExportJob.isRunning()) watchExport()
         if (MergeJob.isRunning(dir)) watch() else if (MergeJob.isReady(dir)) show() else begin()
     }
 
-    private fun button(label: String, action: () -> Unit) = Button(this).apply {
-        text = label
-        setOnClickListener { action() }
+    override fun onResume() {
+        super.onResume()
+        // The crop screen may have picked another area.
+        val before = shownArea ?: return
+        if (waiting || working) return
+        val now = try { ScanResult(dir).area() } catch (e: Exception) { return }
+        if (now != before) show()
+    }
+
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        out.putInt("map", map)
     }
 
     override fun onDestroy() { ticker.removeCallbacksAndMessages(null); super.onDestroy() }
@@ -141,37 +187,94 @@ class ResultActivity : Activity() {
     private fun repeated() = files() + 3
 
     private fun labels() {
-        strength.text = "Normals: ${result?.normalStrength ?: 1}x"
-        mapButton.text = "Map: ${MAPS[map]}"
-        cropButton.text = if (crop) "Crop: on" else "Crop: off"
-        seamlessButton.text = if (seamless) "Seamless: on" else "Seamless: off"
-        compare.text = if (seamless) "Hold: repeated" else "Hold: unmerged"
+        seamlessTool.tint(if (seamless) Ui.ACCENT else Ui.TEXT)
+        seamlessTool.isSelected = seamless
+        compare.text = if (seamless) "Hold to see it repeated" else "Hold to see unmerged"
     }
 
-    private fun buttons(ready: Boolean, retry: Boolean) {
-        for (b in listOf(mapButton, cropButton, seamlessButton, model, compare, save, strength)) b.isEnabled = ready
-        export.isEnabled = ready && !ExportJob.isRunning()
-        again.isEnabled = retry
+    /** Which controls can be used now. */
+    private fun ready(on: Boolean) {
+        for (v in listOf(maps, cropTool, seamlessTool, modelTool)) {
+            v.usable(on)
+            if (v is Segmented) for (i in 0 until v.childCount) v.getChildAt(i).isEnabled = on
+        }
+        saveTool.usable(on && !saving)
+        compare.visibility = if (on) View.VISIBLE else View.GONE
     }
 
-    /** Steps through 1, 2, 4 and 8 times the real steepness. Saving and 3D use the same map. */
-    private fun changeStrength() {
-        val r = result ?: return
-        val next = if (r.normalStrength >= 8) 1 else r.normalStrength * 2
-        buttons(ready = false, retry = false)
-        strength.text = "Working"
+    /** Text in the middle of the picture area, or nothing. */
+    private fun say(text: String?, progress: Int? = null, again: Boolean = false) {
+        message.text = text ?: ""
+        message.visibility = if (text != null) View.VISIBLE else View.GONE
+        bar.visibility = if (progress != null) View.VISIBLE else View.GONE
+        bar.progress = progress ?: 0
+        retry.visibility = if (again) View.VISIBLE else View.GONE
+    }
+
+    private fun menu() {
+        val sheet = Sheet(this)
+        val r = result
+        if (r != null && viewer != null) {
+            sheet.item(R.drawable.ic_info, "Details") { details(r) }
+            sheet.item(R.drawable.ic_strength, "Normal strength", "${r.normalStrength}×") { strengthMenu(r) }
+        }
+        if (!waiting && !working) {
+            if (r != null) sheet.item(R.drawable.ic_refresh, "Merge again") { begin() }
+            if (MergeJob.isReady(dir) && !ExportJob.isRunning()) sheet.item(R.drawable.ic_export, "Export test data") { startExport() }
+        }
+        sheet.item(R.drawable.ic_trash, "Delete scan", color = Ui.DANGER) { confirmDelete() }.show()
+    }
+
+    private fun details(r: ScanResult) {
+        val t = shown ?: r
+        val lines = mutableListOf(
+            "Merged picture: ${r.width} × ${r.height} px (%.0f MP)".format(r.width.toLong() * r.height / 1e6),
+            "Texture: ${t.area().width()} × ${t.area().height()} px" + if (t.tiled) ", seamless" else "",
+            "Used ${r.positionsUsed} of ${r.positions} shots, merged in ${r.seconds} s",
+            if (r.guessed) "Relief is only guessed. Scan at least 3 positions to measure it"
+            else "Relief: about %.2f mm from lowest to highest".format(r.heightRangeMm),
+        )
+        if (!r.guessed) lines += "Shine: %s, measured on %.0f%% of the area and estimated elsewhere".format(
+            shine(r), r.roughnessMeasured * 100)
+        if (r.sweepUsed > 0) lines += "Shine sweep: ${r.sweepUsed} frames used"
+        Sheet(this).title("Details").text(lines.joinToString("\n")).show()
+    }
+
+    private fun shine(r: ScanResult) = if (r.roughness < 0.35) "glossy" else if (r.roughness < 0.6) "satin" else "matte"
+
+    private fun strengthMenu(r: ScanResult) {
+        val steps = listOf(1, 2, 4, 8)
+        var close = {}
+        val choice = Segmented(this, steps.map { "$it×" }, height = 44) {
+            close()
+            if (steps[it] != r.normalStrength) changeStrength(r, steps[it])
+        }
+        choice.selected = steps.indexOf(r.normalStrength)
+        val sheet = Sheet(this).title("Normal strength")
+            .text("How much steeper the normal map is than the real surface. Saving and 3D use the same map.")
+            .view(choice)
+        close = { sheet.dismiss() }
+        sheet.show()
+    }
+
+    private fun changeStrength(r: ScanResult, next: Int) {
+        working = true
+        ready(false)
+        notice.text = "Updating the normal map"
+        notice.visibility = View.VISIBLE
         thread {
             val problem = try { r.makeNormals(next); null
             } catch (e: Exception) { "Could not change it: ${e.message ?: e}"
             } catch (e: OutOfMemoryError) { "Not enough memory. Close other apps and try again" }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
+                working = false
+                notice.visibility = View.GONE
                 if (problem != null) Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
-                labels()
                 if (seamless) show()
                 else {
                     viewer?.forget(files())
-                    buttons(ready = true, retry = true)
+                    ready(true)
                 }
             }
         }
@@ -179,91 +282,98 @@ class ResultActivity : Activity() {
 
     private fun begin() {
         if (!MergeJob.start(dir)) {
-            info.text = "Another scan is being merged. Try again when it's done"
-            buttons(viewer != null, true)
+            if (viewer != null) Toast.makeText(this, "Another scan is being merged. Try again when it's done", Toast.LENGTH_LONG).show()
+            else {
+                subtitle.text = "Not merged"
+                ready(false)
+                say("Another scan is being merged. Try again when it's done", again = true)
+            }
             return
         }
         watch()
     }
 
     private fun watch() {
-        stage.removeAllViews()
+        holder.removeAllViews()
         viewer = null
+        shownArea = null
         waiting = true
-        buttons(ready = false, retry = false)
+        ready(false)
+        subtitle.text = "Merging"
         tick()
     }
 
     private fun tick() {
         if (!waiting) return
         if (MergeJob.isRunning(dir)) {
-            info.text = "Merging, ${MergeJob.progress()}%\nKeep the app open. This can take a minute or more"
+            val done = MergeJob.progress()
+            say("Merging, $done%\nKeep the app open. This can take a minute or more", done)
             ticker.postDelayed({ tick() }, 300)
             return
         }
         waiting = false
         val error = MergeJob.error(dir)
         if (error != null) {
-            info.text = error
-            buttons(ready = false, retry = true)
+            subtitle.text = "Not merged"
+            say(error, again = true)
         } else show()
     }
 
     private fun show() {
         val r = try { ScanResult(dir) } catch (e: Exception) {
-            info.text = "Could not open this result. Merge it again"
-            buttons(ready = false, retry = true)
+            subtitle.text = "Not merged"
+            ready(false)
+            say("Could not open this result. Merge it again", again = true)
             return
         }
         result = r
         labels()
-        if (seamless && !Seamless.isReady(r, crop)) {
+        if (seamless && !Seamless.isReady(r)) {
             makeTile(r)
             return
         }
         val t = if (seamless) try { ScanResult(dir, tiled = true) } catch (e: Exception) { r } else r
         shown = t
-        info.text = "${intent.getStringExtra(TITLE)}: ${r.width} x ${r.height} (%.0f MP), used ".format(r.width.toLong() * r.height / 1e6) +
-            "${r.positionsUsed} of ${r.positions} shots, ${r.seconds} s\n" +
-            (if (r.guessed) "Relief is only guessed. Scan at least 3 positions to measure it\n"
-            else "Relief: about %.2f mm from lowest to highest\n".format(r.heightRangeMm)) +
-            (if (r.guessed) "" else "Shine: %s, measured on %.0f%% of the area and estimated elsewhere\n".format(
-                if (r.roughness < 0.35) "glossy" else if (r.roughness < 0.6) "satin" else "matte", r.roughnessMeasured * 100)) +
-            (if (r.sweepUsed > 0) "Shine sweep: ${r.sweepUsed} frames used\n" else "") +
-            (if (t.tiled) "Seamless tile: ${t.width} x ${t.height}\n" else "") +
-            "Pinch or double-tap to zoom, then drag"
-        stage.removeAllViews()
+        shownArea = r.area()
+        val area = t.area()
+        subtitle.text = "${area.width()} × ${area.height()} · " +
+            (if (r.guessed) "relief guessed" else "relief %.1f mm · %s".format(r.heightRangeMm, shine(r))) +
+            (if (t.tiled) " · seamless" else "")
+        say(null)
+        holder.removeAllViews()
         val colors = if (t.tiled) listOf(t.colorFile) else listOf(t.colorFile, File(dir, MergeJob.SINGLE))
         val others = listOf<() -> Bitmap>(
             { BitmapFactory.decodeFile(t.normalFile.path) },
-            { t.heightPicture(t.onMap(t.area(crop))) },
+            { t.heightPicture(t.onMap(t.area())) },
             { BitmapFactory.decodeFile(t.roughFile.path) },
         )
         val loaders = if (t.tiled) others + listOf({ fourTimes(t) }) else others
         viewer = CompareView(this, colors, loaders).also {
-            it.bounds = t.area(crop)
+            it.bounds = area
             it.index = picture()
-            stage.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            holder.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
-        buttons(ready = true, retry = true)
+        ready(true)
     }
 
     /** Cutting the tile takes a few seconds, so it happens in the background. */
     private fun makeTile(r: ScanResult) {
-        stage.removeAllViews()
+        holder.removeAllViews()
         viewer = null
         shown = null
-        buttons(ready = false, retry = false)
-        info.text = "Making the seamless tile. This takes a few seconds"
-        val cropped = crop
+        shownArea = null
+        working = true
+        ready(false)
+        say("Making the seamless tile\nThis takes a few seconds")
         thread {
             val problem = try {
-                Seamless.make(r, cropped)
-                if (Seamless.isReady(r, cropped)) null else "Could not make a seamless tile"
+                Seamless.make(r)
+                if (Seamless.isReady(r)) null else "Could not make a seamless tile"
             } catch (e: Exception) { "Could not make a seamless tile: ${e.message ?: e}"
             } catch (e: OutOfMemoryError) { "Not enough memory. Close other apps and try again" }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
+                working = false
                 if (problem != null) {
                     Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
                     seamless = false
@@ -301,49 +411,60 @@ class ResultActivity : Activity() {
         return four
     }
 
+    private fun confirmDelete() {
+        if (MergeJob.isRunning(dir)) {
+            Toast.makeText(this, "This scan is being merged right now", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Sheet(this).title("Delete this scan?")
+            .text("The scan and its photos will be removed. This can't be undone. Pictures already saved to the gallery stay.")
+            .confirm("Delete", Ui.DANGER) {
+                dir.deleteRecursively()
+                finish()
+            }
+            .show()
+    }
+
     /** Saves a small copy of the scan for tuning the app away from the phone. */
     private fun startExport() {
         if (!ExportJob.start(applicationContext, dir)) {
             Toast.makeText(this, "An export is already running", Toast.LENGTH_SHORT).show()
             return
         }
-        export.isEnabled = false
         watchExport()
     }
 
     private fun watchExport() {
         if (ExportJob.isRunning()) {
-            export.text = "Exporting, ${ExportJob.progress}%"
+            notice.text = "Exporting, ${ExportJob.progress}%"
+            notice.visibility = View.VISIBLE
             ticker.postDelayed({ watchExport() }, 300)
             return
         }
-        export.text = "Export test data"
-        export.isEnabled = viewer != null
+        notice.visibility = View.GONE
         val problem = ExportJob.problem
         val files = ExportJob.files
-        AlertDialog.Builder(this)
-            .setMessage(problem ?: ("Saved ${files.size} ${if (files.size == 1) "file" else "files"}, ${ScanStore.size(ExportJob.bytes)} in total, to " +
+        val sheet = Sheet(this).title(if (problem == null) "Test data saved" else "Export failed")
+            .text(problem ?: ("Saved ${files.size} ${if (files.size == 1) "file" else "files"}, ${ScanStore.size(ExportJob.bytes)} in total, to " +
                 "Download/Texture Extractor. They contain small copies of this scan's photos"))
-            .setPositiveButton("OK", null)
-            .apply {
-                if (problem == null) setNeutralButton("Share") { _, _ ->
-                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND_MULTIPLE).setType("application/zip")
-                        .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(files))
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share test data"))
-                }
-            }
-            .show()
+        if (problem == null) sheet.view(pill("Share", Ui.ACCENT, Ui.ON_ACCENT) {
+            sheet.dismiss()
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND_MULTIPLE).setType("application/zip")
+                .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(files))
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share test data"))
+        })
+        sheet.show()
     }
 
     private fun saveToGallery() {
         val r = shown ?: return
-        val cropped = crop
-        save.isEnabled = false
-        save.text = "Saving"
+        saving = true
+        saveTool.usable(false)
+        saveTool.name("Saving")
         thread {
             val message = try {
                 val name = "texture-${dir.name}" + if (r.tiled) "-seamless" else ""
-                val picture = r.area(cropped)
+                val picture = r.area()
                 val whole = picture == r.full
                 export("$name-color.jpg", "image/jpeg") { out ->
                     if (whole) r.colorFile.inputStream().use { it.copyTo(out) }
@@ -367,8 +488,9 @@ class ResultActivity : Activity() {
             } catch (e: OutOfMemoryError) { "Not enough memory. Close other apps and try again" }
             runOnUiThread {
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-                save.text = "Save to gallery"
-                save.isEnabled = viewer != null
+                saving = false
+                saveTool.name("Save")
+                saveTool.usable(viewer != null)
             }
         }
     }

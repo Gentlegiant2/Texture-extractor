@@ -166,11 +166,15 @@ class ResultActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        // The crop screen may have picked another area.
+        // The crop screen may have picked another area, and the 3D view may have switched seamless.
         val before = shownArea ?: return
         if (waiting || working) return
         val now = try { ScanResult(dir).area() } catch (e: Exception) { return }
-        if (now != before) show()
+        val wanted = Seamless.on(this)
+        if (now != before || wanted != seamless) {
+            seamless = wanted
+            show()
+        }
     }
 
     override fun onSaveInstanceState(out: Bundle) {

@@ -21,7 +21,8 @@ textures with normal and height maps. Target phone: Galaxy S26 Ultra.
 Camera check (done) -> guided capture (done) -> merge of the whole area (done) -> normals, height, smart crop, 3D viewer (done) -> roughness, close-up mode, lens correction (0.7) -> shine sweep capture and test data export (0.8) ->
 roughness and relief from the sweep, room light and glare removed, flat stays flat, sharper color (0.9) -> purple glare fix,
 video-style sweep, photographed surroundings in 3D, seamless tiling (0.10) -> new look and Layers icon, manual crop,
-repeat slider, rotate and blur the surroundings (0.11, screens compiled but never run before release)
+repeat slider, rotate and blur the surroundings (0.11, works on the phone) -> 3D menu that swipes away,
+seamless switch in the 3D view (0.12)
 
 ## To do
 - Tracker: use the gyro to correct for tilt and twist, and log match score and gyro readings during scans to see why
@@ -116,6 +117,9 @@ blurred behind the shape.
 
 Repeat is a slider from 1x to 8x and only a shader uniform; round shapes use a whole number around (`Models.around`).
 Surroundings can be turned and the background blurred (`uSoft` in `sky.frag`). The HDRIs are small, so even 0% is soft.
+
+The menu is a `PullSheet` lying over the full screen 3D view: swipe it down to leave only its tab. `Renderer.raise` moves the
+shape up to stay clear of it. Seamless On/Off under Material is the same stored setting as the result screen's button.
 
 ## Look (Ui.kt)
 Screens are built in code from the colors and controls in `Ui.kt` (`pill`, `Segmented`, `Slider`, `Tool`, `Sheet`). Rarely

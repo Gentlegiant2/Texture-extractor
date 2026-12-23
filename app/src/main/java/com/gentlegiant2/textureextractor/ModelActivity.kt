@@ -13,6 +13,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.WindowInsets
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
@@ -44,6 +45,7 @@ class ModelActivity : Activity() {
         private const val PLANE = 2
         private const val SCENE = "scene"
         private const val SOFT = "background_blur"
+        private const val MAKING = "Making the seamless tile…"
         /** The surroundings in assets/env, after the built in plain light. */
         private val SCENES = listOf("plain", "studio", "park", "sunset", "warehouse")
     }
@@ -94,6 +96,8 @@ class ModelActivity : Activity() {
 
     private lateinit var surface: GLSurfaceView
     private lateinit var note: TextView
+    private lateinit var pull: PullSheet
+    private lateinit var seamlessChoice: Segmented
     private lateinit var turnSlider: Slider
     private lateinit var blurSlider: Slider
     private val renderer by lazy {
@@ -103,6 +107,11 @@ class ModelActivity : Activity() {
         }
     }
     private var maps: Maps? = null
+    /** The maps the drawing thread has been given. */
+    private var uploaded: Maps? = null
+    private var loading = 0
+    /** Show the seamless tile instead of the scan as it is. */
+    private var seamless = false
     private var shape = 1
     private var building = 0
     private var moveLight = false
@@ -118,6 +127,7 @@ class ModelActivity : Activity() {
         scene = prefs.getInt(SCENE, 0).coerceIn(0, SCENES.size - 1)
         renderer.soft = prefs.getInt(SOFT, 35) / 100f
         shape = savedInstanceState?.getInt("shape") ?: 1
+        seamless = savedInstanceState?.getBoolean("seamless") ?: intent.getBooleanExtra(TILED, false)
 
         surface = object : GLSurfaceView(this) {
             private var x = 0f
@@ -186,13 +196,6 @@ class ModelActivity : Activity() {
             addView(shapes, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
             clearOfBars(bottom = false)
         }
-        val view3d = FrameLayout(this).apply {
-            addView(surface, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
-            addView(note, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-                .apply { setMargins(dp(16), 0, dp(16), dp(36)) })
-        }
-
         val material = materialPane()
         val lighting = lightingPane()
         val panes = FrameLayout(this).apply {
@@ -243,12 +246,21 @@ class ModelActivity : Activity() {
             addView(panes, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
             clearOfBars(top = false)
         }
-        setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        pull = PullSheet(this, sheet) { covered ->
+            // Keep the shape and the hint in the part that can be seen.
+            if (surface.height > 0) renderer.raise = covered / surface.height.toFloat()
+            val bar = note.rootWindowInsets?.getInsets(WindowInsets.Type.systemBars())?.bottom ?: 0
+            note.translationY = -max(covered, bar).toFloat()
+            surface.requestRender()
+        }
+        pull.tuck(savedInstanceState?.getBoolean("tucked") ?: false, animate = false)
+        setContentView(FrameLayout(this).apply {
             setBackgroundColor(Ui.BG)
-            addView(view3d, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            // The sheet's round corners lie over the 3D view.
-            addView(sheet, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = -dp(24) })
+            addView(surface, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+            addView(note, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                .apply { setMargins(dp(16), 0, dp(16), dp(40)) })
+            addView(pull, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
         })
         surround()
         pickScene(scene)
@@ -261,6 +273,8 @@ class ModelActivity : Activity() {
         super.onSaveInstanceState(out)
         out.putInt("shape", shape)
         out.putInt("tab", currentTab())
+        out.putBoolean("tucked", pull.tucked)
+        out.putBoolean("seamless", seamless)
     }
 
     private fun materialPane() = LinearLayout(this).apply {
@@ -282,6 +296,21 @@ class ModelActivity : Activity() {
             renderer.look = it
             surface.requestRender()
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
+        addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label("Seamless tiling", 13f, Ui.DIM), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            seamlessChoice = Segmented(context, listOf("Off", "On"), height = 36) { setSeamless(it == 1) }
+            seamlessChoice.selected = if (seamless) 1 else 0
+            addView(seamlessChoice, LinearLayout.LayoutParams(dp(180), WRAP_CONTENT))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+    }
+
+    /** The same setting as the Seamless button on the scan's screen. */
+    private fun setSeamless(on: Boolean) {
+        if (on == seamless) return
+        seamless = on
+        Seamless.set(this, on)
+        load()
     }
 
     private fun lightingPane() = LinearLayout(this).apply {
@@ -387,9 +416,22 @@ class ModelActivity : Activity() {
         surface.requestRender()
     }
 
-    private fun load() = thread {
+    private fun load() {
+        val id = ++loading
+        val tile = seamless
+        thread { read(id, tile) }
+    }
+
+    private fun read(id: Int, tile: Boolean) {
         try {
-            val r = ScanResult(File(intent.getStringExtra(ResultActivity.DIR)!!), intent.getBooleanExtra(TILED, false))
+            val dir = File(intent.getStringExtra(ResultActivity.DIR)!!)
+            val own = ScanResult(dir)
+            if (tile && !Seamless.isReady(own)) {
+                runOnUiThread { if (id == loading) say(MAKING) }
+                Seamless.make(own)
+                check(Seamless.isReady(own)) { "cutting failed" }
+            }
+            val r = if (tile) ScanResult(dir, tiled = true) else own
             val area = r.area()
             val map = r.onMap(area)
             val color = r.texture(r.colorFile, area, 4096)
@@ -415,12 +457,21 @@ class ModelActivity : Activity() {
             // Real size: the scan distance and the lens give millimeters per pixel.
             val widthMm = map.width() * r.mmPerMapPixel
             val m = Maps(color, normal, rough, height, w, h, area.width() / area.height().toDouble(), r.heightRangeMm / widthMm, r.tiled)
-            runOnUiThread { maps = m; rebuild() }
+            runOnUiThread { if (id == loading) { maps = m; rebuild() } }
         } catch (e: Exception) {
-            runOnUiThread { say("Could not load the maps: ${e.message ?: e}") }
+            runOnUiThread { if (id == loading) failed(tile, "Could not load the maps: ${e.message ?: e}") }
         } catch (e: OutOfMemoryError) {
-            runOnUiThread { say("Not enough memory. Close other apps and try again") }
+            runOnUiThread { if (id == loading) failed(tile, "Not enough memory. Close other apps and try again") }
         }
+    }
+
+    /** A tile that cannot be made is switched off again, so that the scan itself still shows. */
+    private fun failed(tile: Boolean, problem: String) {
+        say(problem)
+        if (!tile) return
+        note.animate().alpha(0f).setStartDelay(5000).setDuration(600)
+        seamlessChoice.selected = 0
+        setSeamless(false)
     }
 
     private fun rebuild() {
@@ -431,12 +482,14 @@ class ModelActivity : Activity() {
             val mesh = Models.build(index, m.aspect)
             runOnUiThread {
                 if (id != building) return@runOnUiThread
-                if (note.text == "Loading") {
+                if (note.text.toString() == "Loading") {
                     say("Drag to turn · pinch to zoom · two fingers to move")
                     note.animate().alpha(0f).setStartDelay(3500).setDuration(600)
-                }
+                } else if (note.text.toString() == MAKING) note.animate().alpha(0f).setStartDelay(0).setDuration(300)
+                val fresh = uploaded !== m
+                uploaded = m
                 surface.queueEvent {
-                    if (!renderer.hasMaps) renderer.setMaps(m.color, m.normal, m.rough, m.height, m.hw, m.hh, m.tiled)
+                    if (fresh) renderer.setMaps(m.color, m.normal, m.rough, m.height, m.hw, m.hh, m.tiled)
                     renderer.setMesh(mesh, index, m.aspect, m.liftPerWidth)
                 }
                 surface.requestRender()
@@ -460,7 +513,10 @@ class ModelActivity : Activity() {
         @Volatile var turnAround = 0f
         /** How far out of focus the background is, 0 to 1. */
         @Volatile var soft = 0.35f
-        var hasMaps = false; private set
+        /** How far up the middle of the view is moved, as a part of its height, to clear the menu. */
+        @Volatile var raise = 0f
+        private var hasMaps = false
+        private val textures = IntArray(4)
         private var tiled = false
 
         private val turn = FloatArray(16)
@@ -526,14 +582,14 @@ class ModelActivity : Activity() {
             val wrap = if (tile) GL_REPEAT else GL_CLAMP_TO_EDGE
             // Kept, because Android may throw away everything on the graphics chip and ask for it again.
             pendingMaps = {
-                val ids = IntArray(4)
-                glGenTextures(4, ids, 0)
+                glDeleteTextures(4, textures, 0)     // The ones shown before, if any.
+                glGenTextures(4, textures, 0)
                 val most = FloatArray(1)
                 glGetFloatv(0x84FF, most, 0)     // Sharper textures at a slant, where supported.
                 while (glGetError() != GL_NO_ERROR) { /* Not supported everywhere, and not needed. */ }
                 for (i in 0..3) {
                     glActiveTexture(GL_TEXTURE0 + i)
-                    glBindTexture(GL_TEXTURE_2D, ids[i])
+                    glBindTexture(GL_TEXTURE_2D, textures[i])
                     when (i) {
                         0 -> GLUtils.texImage2D(GL_TEXTURE_2D, 0, color, 0)
                         1 -> GLUtils.texImage2D(GL_TEXTURE_2D, 0, normal, 0)
@@ -630,6 +686,7 @@ class ModelActivity : Activity() {
             val t = IntArray(1)
             glGenTextures(1, t, 0)
             envTexture = t[0]
+            textures.fill(0)    // A new surface has none of the old ones.
             glEnable(GL_DEPTH_TEST)
             glEnable(GL_CULL_FACE)
             glClearColor(0.09f, 0.09f, 0.10f, 1f)
@@ -690,6 +747,7 @@ class ModelActivity : Activity() {
             }
             glUseProgram(program)
             Matrix.perspectiveM(projection, 0, fov.toFloat(), aspect, 0.1f, 30f)
+            projection[9] = -raise
             Matrix.setLookAtM(view, 0, x, y, distance, x, y, 0f, 0f, 1f, 0f)
             Matrix.multiplyMM(both, 0, projection, 0, view, 0)
             // Repeats per model unit. Going around a sphere or vase they are rounded to fit.

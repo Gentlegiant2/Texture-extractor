@@ -14,6 +14,12 @@ object NativeShrink {
     external fun photo(path: String, bitmap: Bitmap): Boolean
     external fun normals(height: ByteBuffer, slope: Float, bitmap: Bitmap): Boolean
     external fun grain(color: Bitmap, rough: Bitmap): Boolean
+    /** Smooths the three maps in place, see smooth.h. heights is a direct buffer of 16 bit values. */
+    external fun smooth(normals: Bitmap, heights: ByteBuffer, rough: Bitmap, amount: Float): Boolean
+    /** Cuts a turned box with its middle at x, y out of from, filling to. kind: 0 color, 1 normals, 2 gray. See turn.h. */
+    external fun turn(from: Bitmap, to: Bitmap, x: Float, y: Float, angle: Float, kind: Int): Boolean
+    external fun turnHeights(from: ByteBuffer, width: Int, height: Int, to: ByteBuffer, outWidth: Int, outHeight: Int,
+                             x: Float, y: Float, angle: Float): Boolean
     external fun adjust(bitmap: Bitmap, matrix: FloatArray, sharpen: Float, radius: Int, wrap: Boolean): Boolean
 }
 

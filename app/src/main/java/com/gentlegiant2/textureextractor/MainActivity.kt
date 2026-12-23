@@ -172,7 +172,8 @@ class MainActivity : Activity() {
             val newest = max(File(dir, MergeJob.MERGED).lastModified(), File(dir, ScanResult.CROP_FILE).lastModified())
             val kept = if (card.lastModified() >= newest) BitmapFactory.decodeFile(card.path) else null
             kept ?: run {
-                val r = ScanResult(dir)
+                var r = ScanResult(dir)
+                if (r.unturned) { Turn.make(r); r = ScanResult(dir) }
                 val area = r.area()
                 val side = min(area.width(), area.height())
                 val left = area.centerX() - side / 2

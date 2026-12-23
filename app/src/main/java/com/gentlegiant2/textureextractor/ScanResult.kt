@@ -14,8 +14,11 @@ import java.nio.channels.FileChannel
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-/** A finished merge on disk: its sizes, its crop and its maps. With tiled, the seamless copy of them (see Seamless). */
-class ScanResult(val dir: File, val tiled: Boolean = false) {
+/**
+ * A finished merge on disk: its sizes, its crop and its maps. With tiled, the seamless copy of them (see Seamless). With
+ * asMerged, the maps without the crop's rotation, which the crop screen works on.
+ */
+class ScanResult(val dir: File, val tiled: Boolean = false, private val asMerged: Boolean = false) {
     private val o = JSONObject(File(dir, if (tiled) Seamless.DETAILS else "merge.json").readText())
     // AI normals: when switched on and made, its two maps stand in for the measured ones.
     private val aiMaps = if (tiled) null else AiNormals.details(dir)
@@ -23,16 +26,53 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
     val ai = if (tiled) o.optBoolean("ai_maps") else aiMaps != null
     /** True when the relief was measured the new way, see MergeJob.setNewMethod. */
     val newMethod = o.optBoolean("new_method")
-    val colorFile = File(dir, if (tiled) Seamless.COLOR else MergeJob.MERGED)
-    val normalFile = File(dir, if (tiled) Seamless.NORMAL else if (aiMaps != null) AiNormals.NORMAL else MergeJob.NORMAL)
     /** True when the roughness map shown has the grain detail added, see Grain. */
     val grain: Boolean = if (tiled) o.optBoolean("grain") else Grain.on(dir) && Grain.ready(dir)
-    val roughFile = File(dir, if (tiled) Seamless.ROUGH else if (grain) Grain.FILE else MergeJob.ROUGH)
-    private val heightFile = File(dir, if (tiled) Seamless.HEIGHT else if (aiMaps != null) AiNormals.HEIGHT else MergeJob.HEIGHT)
-    val width = o.getInt("width")
-    val height = o.getInt("height")
-    val mapWidth = o.getInt("map_width")
-    val mapHeight = o.getInt("map_height")
+
+    val mergedWidth = o.getInt("width")
+    val mergedHeight = o.getInt("height")
+    /** The crop picked by hand, as written by setCrop. */
+    private val crop: JSONObject? = if (tiled) null else try { JSONObject(File(dir, CROP_FILE).readText()) } catch (e: Exception) { null }
+    /** The rotated crop, or null when the picture is not turned. */
+    val turn: Turned? = crop?.let { c ->
+        try {
+            val angle = c.optDouble("angle", 0.0).toFloat()
+            if (angle == 0f) null else Turned(
+                ((c.getDouble("left") + c.getDouble("right")) / 2 * mergedWidth).toFloat(),
+                ((c.getDouble("top") + c.getDouble("bottom")) / 2 * mergedHeight).toFloat(),
+                ((c.getDouble("right") - c.getDouble("left")) * mergedWidth).toFloat(),
+                ((c.getDouble("bottom") - c.getDouble("top")) * mergedHeight).toFloat(), angle,
+            ).fitted(mergedWidth.toFloat(), mergedHeight.toFloat())
+        } catch (e: Exception) { null }
+    }
+    private val whole = listOf(
+        File(dir, if (tiled) Seamless.NORMAL else if (aiMaps != null) AiNormals.NORMAL else MergeJob.NORMAL),
+        File(dir, if (tiled) Seamless.HEIGHT else if (aiMaps != null) AiNormals.HEIGHT else MergeJob.HEIGHT),
+        File(dir, if (tiled) Seamless.ROUGH else if (grain) Grain.FILE else MergeJob.ROUGH))
+    /** What a rotated crop is cut from: color, unmerged color, normals, height, roughness. */
+    val turnSources get() = listOf(File(dir, MergeJob.MERGED), File(dir, MergeJob.SINGLE)) + whole
+    /** The rotated crop's own files, once they are made. */
+    private val turned: JSONObject? = if (asMerged) null else turn?.let { Turn.made(dir, it, turnSources) }
+    /** True when the rotated crop is still to be cut, which prepared does. */
+    val unturned = !asMerged && turn != null && turned == null
+
+    val colorFile = File(dir, if (turned != null) Turn.COLOR else if (tiled) Seamless.COLOR else MergeJob.MERGED)
+    /** The unmerged picture, to compare with. */
+    val singleFile = File(dir, if (turned != null) Turn.SINGLE else MergeJob.SINGLE)
+    /** The normal, height and roughness maps before any smoothing. For a tile, the tile's own, which have it already. */
+    val measured = if (turned != null) listOf(File(dir, Turn.NORMAL), File(dir, Turn.HEIGHT), File(dir, Turn.ROUGH)) else whole
+    /** How much the maps are smoothed, 0 to 100, see Smooth. */
+    val smooth = if (tiled) o.optInt("smooth") else Smooth.amount(dir)
+    private val smoothed = !tiled && !unturned && smooth > 0 && Smooth.isReady(dir, smooth, measured)
+    /** True when smoothing is wanted and still to be done, which prepared does. */
+    val unsmoothed = !tiled && !asMerged && smooth > 0 && !smoothed
+    val normalFile = if (smoothed) File(dir, Smooth.NORMAL) else measured[0]
+    private val heightFile = if (smoothed) File(dir, Smooth.HEIGHT) else measured[1]
+    val roughFile = if (smoothed) File(dir, Smooth.ROUGH) else measured[2]
+    val width = turned?.getInt("width") ?: mergedWidth
+    val height = turned?.getInt("height") ?: mergedHeight
+    val mapWidth = turned?.getInt("map_width") ?: o.getInt("map_width")
+    val mapHeight = turned?.getInt("map_height") ?: o.getInt("map_height")
     val heightRangeMm = (aiMaps ?: o).getDouble("height_range_mm")
     val mmPerMapPixel = o.getDouble("mm_per_map_pixel")
     val guessed = o.optBoolean("maps_guessed")
@@ -53,30 +93,66 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
     val frames = o.getInt("frames_used")
     val seconds = o.getInt("seconds")
     val full = Rect(0, 0, width, height)
-    /** The area the merge picked by itself (smart crop). */
-    val auto: Rect = o.getJSONArray("crop").let { a ->
+    /** The area the merge picked by itself (smart crop). A rotated crop is already cut, so then it is everything. */
+    val auto: Rect = if (turned != null) Rect(full) else o.getJSONArray("crop").let { a ->
         Rect(a.getInt(0), a.getInt(1), a.getInt(0) + a.getInt(2), a.getInt(1) + a.getInt(3)).apply { if (!intersect(full) || width() < 16 || height() < 16) set(full) }
     }
 
     /** The area chosen by hand on the crop screen, if any. Kept as fractions, so it survives a new merge. */
-    private val custom: Rect? = if (tiled) null else try {
-        val c = JSONObject(File(dir, CROP_FILE).readText())
+    private val custom: Rect? = if (turned != null) null else crop?.let { c -> try {
         Rect((c.getDouble("left") * width).roundToInt(), (c.getDouble("top") * height).roundToInt(),
             (c.getDouble("right") * width).roundToInt(), (c.getDouble("bottom") * height).roundToInt())
             .takeIf { it.intersect(full) && it.width() >= 16 && it.height() >= 16 }
-    } catch (e: Exception) { null }
+    } catch (e: Exception) { null } }
 
     /** The part of the scan that is the texture. A tile is already cut, so all of it is used. */
     fun area() = Rect(if (tiled) full else custom ?: auto)
 
-    /** Remembers a new area. Choosing the automatic one goes back to following the merge. */
-    fun setArea(r: Rect) {
+    /** The crop as the crop screen shows it. Only for a result made asMerged. */
+    fun selection(): Turned = turn ?: area().let { Turned(it.exactCenterX(), it.exactCenterY(), it.width().toFloat(), it.height().toFloat(), 0f) }
+
+    /** Remembers a new crop. Choosing the automatic one goes back to following the merge. Only for a result made asMerged. */
+    fun setCrop(t: Turned) {
         File(dir, CARD_FILE).delete()   // The library's picture of the old area.
         val file = File(dir, CROP_FILE)
-        if (r == auto) file.delete()
-        else file.writeText(JSONObject()
-            .put("left", r.left / width.toDouble()).put("top", r.top / height.toDouble())
-            .put("right", r.right / width.toDouble()).put("bottom", r.bottom / height.toDouble()).toString())
+        var left = t.x - t.width / 2
+        var top = t.y - t.height / 2
+        var right = left + t.width
+        var bottom = top + t.height
+        if (t.angle == 0f) {
+            Turn.forget(dir)
+            // Whole pixels.
+            val w = t.width.roundToInt().coerceAtMost(mergedWidth)
+            val h = t.height.roundToInt().coerceAtMost(mergedHeight)
+            val x = left.roundToInt().coerceIn(0, mergedWidth - w)
+            val y = top.roundToInt().coerceIn(0, mergedHeight - h)
+            if (Rect(x, y, x + w, y + h) == auto) { file.delete(); return }
+            left = x.toFloat(); top = y.toFloat(); right = (x + w).toFloat(); bottom = (y + h).toFloat()
+        }
+        // For a turned crop these are the box before turning, which may reach past the picture's sides.
+        file.writeText(JSONObject()
+            .put("left", left / mergedWidth.toDouble()).put("top", top / mergedHeight.toDouble())
+            .put("right", right / mergedWidth.toDouble()).put("bottom", bottom / mergedHeight.toDouble())
+            .put("angle", t.angle.toDouble()).toString())
+    }
+
+    /** Gives up on the rotation, keeping the box. */
+    fun dropTurn() {
+        val c = crop ?: return
+        File(dir, CARD_FILE).delete()
+        File(dir, CROP_FILE).writeText(c.put("angle", 0).toString())
+        Turn.forget(dir)
+    }
+
+    /** True when the rotated crop or the smoothing still has to be done. */
+    val pending get() = unturned || unsmoothed
+
+    /** This result with its rotation and smoothing done, which can take a few seconds. */
+    fun prepared(): ScanResult {
+        var r = this
+        if (r.unturned) { Turn.make(r); r = ScanResult(dir) }
+        if (r.unsmoothed) { Smooth.make(r); r = ScanResult(dir) }
+        return r
     }
 
     /** The same area in the smaller normal and height maps. */
@@ -124,7 +200,8 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
     /** Draws the normal map again from the heights, at another strength. Only for the scan's own maps, not a tile. */
     fun makeNormals(strength: Int) {
         check(!ai) { "not for AI normals" }
-        val b = Bitmap.createBitmap(mapWidth, mapHeight, Bitmap.Config.ARGB_8888)
+        // The maps of the whole merge, also when this result shows a rotated crop of them.
+        val b = Bitmap.createBitmap(o.getInt("map_width"), o.getInt("map_height"), Bitmap.Config.ARGB_8888)
         try {
             val h = RandomAccessFile(File(dir, MergeJob.HEIGHT), "r").use { it.channel.map(FileChannel.MapMode.READ_ONLY, 0, it.length()) }
             check(NativeShrink.normals(h, (strength * heightRangeMm / 65535 / mmPerMapPixel).toFloat(), b)) { "the height map does not fit" }

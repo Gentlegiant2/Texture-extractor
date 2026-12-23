@@ -29,7 +29,8 @@ seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro na
 level guide, far scans in a lit room (0.16) -> New method and AI normals switches (0.17) ->
 shape from the shots' angles in a lit room, AI normals build on it, sturdier tracking ->
 roughness from look-alike spots, Grain detail switch, scans from up to 2 m ->
-Export material: Blender, Maya, Unity, glTF, MaterialX
+Export material: Blender, Maya, Unity, glTF, MaterialX ->
+new seamless tiling (bigger tile from many patches), smoothing slider, rotate on the crop screen, twist in the 3D view
 
 ## Level guide (Level.kt, LevelView.kt)
 A spirit level over the preview, from the game rotation vector. The way to hold the phone is taken at Set height (Macro:
@@ -197,13 +198,28 @@ applies to viewing, 3D, tiling and saving.
 
 ## Manual crop (CropActivity.kt, CropBox.kt)
 A box picked by hand replaces the smart crop one. It is stored in `crop.json` as fractions, so it survives a new merge;
-choosing "Auto crop" deletes the file. Always take the area from `ScanResult.area()`. `setArea` also drops `card.jpg`, the
-library's cached square picture. `CropBox` is plain Kotlin and testable off the phone.
+choosing "Auto crop" deletes the file. Always take the area from `ScanResult.area()`. `setCrop` also drops `card.jpg`, the
+library's cached square picture. `CropBox` and `Turned` are plain Kotlin and testable off the phone.
+
+## Rotated crop (Turn.kt, turn.h)
+The crop screen has a slider (45 degrees either way) and a 90 degree button. The picture turns under an upright box,
+which always stays on the picture (`Turned`). `crop.json` then also has `angle` (clockwise), and left/top/right/bottom
+describe the box before turning, which may reach past 0 or 1. With an angle, `Turn` cuts `turned_*` copies of color,
+unmerged color, normals (their directions turned too), roughness and height, and `ScanResult` uses them as if they were
+the scan (area = everything). Cut from the merge (or AI and grain maps), before smoothing and tiling.
+`ScanResult(dir, asMerged = true)` is the unturned view, used by the crop screen. `prepared()` makes whatever is missing;
+call it (off the main thread) before reading maps of a result that is `pending`.
+
+## Smoothing (Smooth.kt, smooth.h)
+A slider per scan in the 3D menu (`smooth.txt`, 0 to 100). An edge keeping filter (domain transform) on the normal map's
+slopes; height and roughness are averaged with the very same weights, so all maps stay in step. Color is not touched.
+Writes `smooth_*` files, with `smooth.json` saying what from; they are made again when a source file changes. The seamless
+tile is cut from the smooth maps. Off is byte for byte the measured maps.
 
 ## 3D viewer
 `Models.kt` builds the shapes and `assets/model.*` are the shaders, both testable off the phone (WebGL2 runs the shaders).
 Repeats are mirrored in the shader to hide seams, except for a seamless tile (`uTiled`). One finger turns or moves the light,
-two fingers pinch and move the view.
+two fingers pinch, move the view and, after a clear twist of 9 degrees, roll the shape.
 Surroundings are CC0 HDRIs from Poly Haven, converted by `tools/make_env.cpp` into `assets/env/*.env` (reflections
 prefiltered by roughness, matte light as spherical harmonics, the brightest spot as the key light). `assets/sky.*` draws them
 blurred behind the shape.
@@ -226,11 +242,16 @@ used actions go in the ⋯ menus. Inside `apply` blocks on a view, a field named
 `alpha`) silently means the view's own.
 
 ## Seamless tiling (app/src/main/cpp/tile.h, Seamless.kt)
-Plain C++, testable off the phone. `planTile` works on a 512 px copy of the color picture: it evens out broad light and dark,
-picks the period where opposite sides match best (with a small vertical or sideways offset for crooked patterns) and cuts a
-winding seam from left to right and from bottom to top. The same plan cuts color, normals, roughness and height at full size.
-The tile is cut on demand into `seamless_*` files next to the result; `seamless.json` says what it was cut from, so it is made
-again after a new merge, a crop change or another normal strength. A single standout mark still shows in every repeat.
+Plain C++, testable off the phone. The tile is up to twice as wide and tall as the area (about 100 MP at most), put
+together from many overlapping patches of it, so it repeats far less than the old single cut out period did.
+`planTile` works on a copy with a long side of 768 px: evens out broad light, finds a repeating pattern (autocorrelation)
+and straightens it so whole periods fit, marks standout places (color outliers, lines, gaps) and places the normal map
+shows as unmeasured, so they aren't copied around, then lays patches on a torus with minimum cost seams. Plain textures
+keep their one-off marks once. In regular patterns one-off damage is healed with clean copies whole periods away, so a
+chip or a gap line disappears from the tile. The same plan cuts color, normals (turned with the straightening), roughness
+and height at full size; seam steps are corrected (Poisson) on each. The tile is cut on demand into `seamless_*` files;
+`seamless.json` says what it was cut from, so it is made again after a new merge, crop, smoothing or normal strength.
+Raise `VERSION` in Seamless.kt when tiling improves.
 
 ## Export material (MaterialFiles.kt, MaterialExport.kt)
 In the result screen's menu. Writes the shown texture (crop, color settings, seamless, AI and grain maps) to

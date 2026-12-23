@@ -1,7 +1,9 @@
 #include "color.h"
 #include "merge.h"
 #include "shrink.h"
+#include "smooth.h"
 #include "tile.h"
+#include "turn.h"
 
 #include <android/bitmap.h>
 #include <exception>
@@ -216,9 +218,6 @@ Java_com_gentlegiant2_textureextractor_NativeShrink_grain(JNIEnv* env, jobject, 
     return ok;
 }
 
-// The seamless tile, see tile.h.
-static TilePlan* tile(jlong h) { return reinterpret_cast<TilePlan*>(h); }
-
 // An RGBA bitmap, locked for as long as this lives. data is null if that failed.
 struct Pixels {
     JNIEnv* env;
@@ -231,6 +230,58 @@ struct Pixels {
     }
     ~Pixels() { if (data) AndroidBitmap_unlockPixels(env, bitmap); }
 };
+
+// Smoothing, see smooth.h. heights is a direct buffer of 16 bit values, all three maps of one size.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_gentlegiant2_textureextractor_NativeShrink_smooth(JNIEnv* env, jobject, jobject normals, jobject heights, jobject rough,
+                                                           jfloat amount) {
+    AndroidBitmapInfo a, b;
+    if (AndroidBitmap_getInfo(env, normals, &a) != 0 || AndroidBitmap_getInfo(env, rough, &b) != 0 ||
+        a.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || b.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        a.width != b.width || a.height != b.height) return JNI_FALSE;
+    auto* h = (uint16_t*)env->GetDirectBufferAddress(heights);
+    if (!h || env->GetDirectBufferCapacity(heights) < (jlong)a.width * a.height * 2) return JNI_FALSE;
+    void *n = nullptr, *r = nullptr;
+    if (AndroidBitmap_lockPixels(env, normals, &n) != 0) return JNI_FALSE;
+    bool ok = AndroidBitmap_lockPixels(env, rough, &r) == 0;
+    if (ok) {
+        try { smoothMaps((uint8_t*)n, a.stride, (int)a.width, (int)a.height, h, (uint8_t*)r, b.stride, amount); }
+        catch (const std::exception&) { ok = false; }
+        AndroidBitmap_unlockPixels(env, rough);
+    }
+    AndroidBitmap_unlockPixels(env, normals);
+    return ok;
+}
+
+// The turned box of a rotated crop, see turn.h. to is the box, from the picture it is cut from.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_gentlegiant2_textureextractor_NativeShrink_turn(JNIEnv* env, jobject, jobject from, jobject to, jfloat x, jfloat y,
+                                                         jfloat angle, jint kind) {
+    const Pixels in(env, from), out(env, to);
+    if (!in.data || !out.data || in.info.width < 2 || in.info.height < 2) return JNI_FALSE;
+    const int w = (int)out.info.width, h = (int)out.info.height;
+    try {
+        turnPicture((const uint8_t*)in.data, (int)in.info.width, (int)in.info.height, in.info.stride, (uint8_t*)out.data, w, h,
+                    out.info.stride, Turn(x, y, angle, w, h), kind);
+    } catch (const std::exception&) { return JNI_FALSE; }
+    return JNI_TRUE;
+}
+
+// from and to are direct buffers of 16 bit heights.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_gentlegiant2_textureextractor_NativeShrink_turnHeights(JNIEnv* env, jobject, jobject from, jint w, jint h, jobject to,
+                                                                jint ow, jint oh, jfloat x, jfloat y, jfloat angle) {
+    const auto* in = (const uint16_t*)env->GetDirectBufferAddress(from);
+    auto* out = (uint16_t*)env->GetDirectBufferAddress(to);
+    if (!in || !out || w < 2 || h < 2 || env->GetDirectBufferCapacity(from) < (jlong)w * h * 2 ||
+        env->GetDirectBufferCapacity(to) < (jlong)ow * oh * 2) return JNI_FALSE;
+    try { turnHeights(in, w, h, out, ow, oh, Turn(x, y, angle, ow, oh)); }
+    catch (const std::exception&) { return JNI_FALSE; }
+    return JNI_TRUE;
+}
+
+// The seamless tile, see tile.h.
+static TilePlan* tile(jlong h) { return reinterpret_cast<TilePlan*>(h); }
 
 // The color settings picked by hand, see color.h.
 extern "C" JNIEXPORT jboolean JNICALL
@@ -248,11 +299,12 @@ Java_com_gentlegiant2_textureextractor_NativeShrink_adjust(JNIEnv* env, jobject,
 
 // small is a copy of the color picture, around 500 pixels on its long side. Returns 0 if no tile can be made.
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_gentlegiant2_textureextractor_NativeTiler_plan(JNIEnv* env, jobject, jobject small) {
-    const Pixels p(env, small);
-    if (!p.data) return 0;
+Java_com_gentlegiant2_textureextractor_NativeTiler_plan(JNIEnv* env, jobject, jobject small, jobject normals, jfloat grow) {
+    const Pixels p(env, small), n(env, normals);
+    if (!p.data || !n.data || n.info.width != p.info.width || n.info.height != p.info.height) return 0;
     try {
-        auto plan = new TilePlan(planTile((const uint8_t*)p.data, (int)p.info.width, (int)p.info.height, p.info.stride));
+        auto plan = new TilePlan(planTile((const uint8_t*)p.data, (int)p.info.width, (int)p.info.height, p.info.stride, grow,
+            (const uint8_t*)n.data, n.info.stride));
         if (plan->ok()) return reinterpret_cast<jlong>(plan);
         delete plan;
     } catch (const std::exception&) { }

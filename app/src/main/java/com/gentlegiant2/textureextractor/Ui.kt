@@ -207,6 +207,9 @@ fun Context.progressLine() = ProgressBar(this, null, android.R.attr.progressBarS
 /** A name, its value, and a track to drag. */
 class Slider(context: Context, name: String, top: Int, start: Int, private val show: (Int) -> String, private val changed: (Int) -> Unit) :
     LinearLayout(context) {
+    /** Called when the finger lifts, for settings too slow to follow while it moves. */
+    var released: (Int) -> Unit = {}
+
     private val title = context.label(name, 13f, Ui.DIM)
     private val value = context.label(show(start), 13f, medium = true)
     private val bar = SeekBar(context)
@@ -214,6 +217,9 @@ class Slider(context: Context, name: String, top: Int, start: Int, private val s
     var progress: Int
         get() = bar.progress
         set(v) { bar.progress = v }
+
+    /** Writes the value again, after what it stands for has changed some other way. */
+    fun refresh() { value.text = show(bar.progress) }
 
     init {
         orientation = VERTICAL
@@ -236,7 +242,7 @@ class Slider(context: Context, name: String, top: Int, start: Int, private val s
         bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar, v: Int, user: Boolean) { value.text = show(v); changed(v) }
             override fun onStartTrackingTouch(s: SeekBar) {}
-            override fun onStopTrackingTouch(s: SeekBar) {}
+            override fun onStopTrackingTouch(s: SeekBar) { released(s.progress) }
         })
         // The thumb needs room past the ends of the track, so the bar reaches a little wider than the text above it.
         addView(bar, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { leftMargin = -dp(9); rightMargin = -dp(9) })

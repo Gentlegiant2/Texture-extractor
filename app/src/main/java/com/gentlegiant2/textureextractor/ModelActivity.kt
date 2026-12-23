@@ -27,7 +27,9 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.concurrent.thread
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.log2
 import kotlin.math.max
@@ -44,8 +46,11 @@ class ModelActivity : Activity() {
         const val TILED = "tiled"
         private const val PLANE = 2
         private const val SCENE = "scene"
+        /** Degrees two fingers must turn before the shape follows. */
+        private const val TWIST = 9f
         private const val SOFT = "background_blur"
         private const val MAKING = "Making the seamless tile…"
+        private const val PREPARING = "Preparing the maps…"
         /** The surroundings in assets/env, after the built in plain light. */
         private val SCENES = listOf("plain", "studio", "park", "sunset", "warehouse")
     }
@@ -139,6 +144,8 @@ class ModelActivity : Activity() {
             private var y = 0f
             private var fingers = 0
             private var two = false
+            private var angle = 0f
+            private var twisted = 0f
             private val pinch = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(d: ScaleGestureDetector): Boolean {
                     renderer.distance = (renderer.distance / d.scaleFactor).coerceIn(1.9f, 8f)
@@ -155,6 +162,17 @@ class ModelActivity : Activity() {
                 // The middle of the first two fingers.
                 val mx = if (count > 1) (e.getX(0) + e.getX(1)) / 2 else e.x
                 val my = if (count > 1) (e.getY(0) + e.getY(1)) / 2 else e.y
+                // Twisting two fingers rolls the shape. Only after a clear twist, or every pinch would spin it a little.
+                if (count > 1) {
+                    val now = Math.toDegrees(atan2(e.getY(1) - e.getY(0), e.getX(1) - e.getX(0)).toDouble()).toFloat()
+                    if (e.actionMasked == MotionEvent.ACTION_MOVE && count == fingers) {
+                        var d = now - angle
+                        if (d > 180) d -= 360
+                        if (d < -180) d += 360
+                        if (abs(twisted) < TWIST) twisted += d else renderer.roll(-d)    // The screen's y points down.
+                    } else twisted = 0f
+                    angle = now
+                }
                 // Skip the jump when a finger is added or lifted.
                 if (e.actionMasked == MotionEvent.ACTION_MOVE && count == fingers) {
                     val dx = (mx - x) / width
@@ -286,6 +304,10 @@ class ModelActivity : Activity() {
         // Relief at 100% and shine in the middle are what was measured.
         addView(Slider(context, "Relief", 300, 100, { "$it%" }) { renderer.depth = it / 100f; surface.requestRender() },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        // Kept with the scan. The maps are made again when the finger lifts.
+        val smoothing = Slider(context, "Smoothing", 100, Smooth.amount(dir), { if (it == 0) "Off" else "$it%" }) {}
+        smoothing.released = { if (it != Smooth.amount(dir)) { Smooth.set(dir, it); load() } }
+        addView(smoothing, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
         addView(Slider(context, "Shine", 100, 50, { if (it == 50) "As scanned" else "%+d".format(it * 2 - 100) }) {
             renderer.shine = (it - 50) / 50f
             surface.requestRender()
@@ -445,11 +467,15 @@ class ModelActivity : Activity() {
     private fun read(id: Int, tile: Boolean) {
         try {
             val dir = File(intent.getStringExtra(ResultActivity.DIR)!!)
-            val own = ScanResult(dir)
+            var own = ScanResult(dir)
+            if (!tile && own.pending) {
+                runOnUiThread { if (id == loading) say(PREPARING) }
+                own = own.prepared()
+            }
             if (tile && !Seamless.isReady(own)) {
                 runOnUiThread { if (id == loading) say(MAKING) }
                 Seamless.make(own)
-                check(Seamless.isReady(own)) { "cutting failed" }
+                check(Seamless.isReady(own)) { "tiling failed" }
             }
             val r = if (tile) ScanResult(dir, tiled = true) else own
             val area = r.area()
@@ -503,9 +529,9 @@ class ModelActivity : Activity() {
             runOnUiThread {
                 if (id != building) return@runOnUiThread
                 if (note.text.toString() == "Loading") {
-                    say("Drag to turn · pinch to zoom · two fingers to move")
+                    say("Drag to turn · two fingers to move, zoom or twist")
                     note.animate().alpha(0f).setStartDelay(3500).setDuration(600)
-                } else if (note.text.toString() == MAKING) note.animate().alpha(0f).setStartDelay(0).setDuration(300)
+                } else if (note.text.toString() == MAKING || note.text.toString() == PREPARING) note.animate().alpha(0f).setStartDelay(0).setDuration(300)
                 val fresh = uploaded !== m
                 uploaded = m
                 surface.queueEvent {
@@ -578,6 +604,16 @@ class ModelActivity : Activity() {
             Matrix.setIdentityM(r, 0)
             Matrix.rotateM(r, 0, Math.toDegrees(dy.toDouble()).toFloat(), 1f, 0f, 0f)
             Matrix.rotateM(r, 0, Math.toDegrees(dx.toDouble()).toFloat(), 0f, 1f, 0f)
+            val o = FloatArray(16)
+            Matrix.multiplyMM(o, 0, r, 0, turn, 0)
+            o.copyInto(turn)
+        }
+
+        /** Rolls around the line of sight, counterclockwise as seen. */
+        @Synchronized fun roll(degrees: Float) {
+            val r = FloatArray(16)
+            Matrix.setIdentityM(r, 0)
+            Matrix.rotateM(r, 0, degrees, 0f, 0f, 1f)
             val o = FloatArray(16)
             Matrix.multiplyMM(o, 0, r, 0, turn, 0)
             o.copyInto(turn)

@@ -58,6 +58,8 @@ class ResultActivity : Activity() {
     private var result: ScanResult? = null    // The scan's own maps
     private var shown: ScanResult? = null     // The ones on screen: the same, or the seamless tile
     private var shownArea: Rect? = null       // The part of the scan that was on screen
+    private var shownSmooth = 0
+    private var shownTurn: Turned? = null
     private var seamless = false
     private var waiting = false               // For a merge
     private var working = false               // On the tile or the normal map
@@ -170,12 +172,13 @@ class ResultActivity : Activity() {
     override fun onResume() {
         super.onResume()
         showColors()    // They may have been changed in the 3D view.
-        // The crop screen may have picked another area, and the 3D view may have switched seamless.
+        // The crop screen may have picked another area or turned it, and the 3D view may have switched seamless or changed
+        // the smoothing.
         val before = shownArea ?: return
         if (waiting || working) return
-        val now = try { ScanResult(dir).area() } catch (e: Exception) { return }
+        val now = try { ScanResult(dir) } catch (e: Exception) { return }
         val wanted = Seamless.on(this)
-        if (now != before || wanted != seamless) {
+        if (now.area() != before || now.turn != shownTurn || now.smooth != shownSmooth || wanted != seamless) {
             seamless = wanted
             show()
         }
@@ -253,7 +256,7 @@ class ResultActivity : Activity() {
     private fun details(r: ScanResult) {
         val t = shown ?: r
         val lines = mutableListOf(
-            "Merged picture: ${r.width} × ${r.height} px (%.0f MP)".format(r.width.toLong() * r.height / 1e6),
+            "Merged picture: ${r.mergedWidth} × ${r.mergedHeight} px (%.0f MP)".format(r.mergedWidth.toLong() * r.mergedHeight / 1e6),
             "Texture: ${t.area().width()} × ${t.area().height()} px" + if (t.tiled) ", seamless" else "",
             "Used ${r.positionsUsed} of ${r.positions} shots, merged in ${r.seconds} s",
             if (r.guessed) "Relief is only guessed. Scan at least 3 positions to measure it"
@@ -308,7 +311,8 @@ class ResultActivity : Activity() {
                 working = false
                 notice.visibility = View.GONE
                 if (problem != null) Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
-                if (seamless) show()
+                // The tile, a rotated crop and smooth maps are all made from the normal map, so they follow the new one.
+                if (seamless || r.smooth > 0 || r.turn != null) show()
                 else {
                     viewer?.forget(files())
                     ready(true)
@@ -442,22 +446,29 @@ class ResultActivity : Activity() {
             makeGrain()
             return
         }
-        if (seamless && !Seamless.isReady(r)) {
+        if (seamless && (r.pending || !Seamless.isReady(r))) {
             makeTile(r)
+            return
+        }
+        if (!seamless && r.pending) {
+            prepare(r)
             return
         }
         val t = if (seamless) try { ScanResult(dir, tiled = true) } catch (e: Exception) { r } else r
         shown = t
         shownArea = r.area()
+        shownSmooth = r.smooth
+        shownTurn = r.turn
         val area = t.area()
         subtitle.text = "${area.width()} × ${area.height()} · " +
             (if (t.ai) "AI normals · " else if (r.guessed) "relief guessed" else "relief %.1f mm · ".format(r.heightRangeMm)) +
             (if (r.guessed && !t.ai) "" else shine(r)) +
             (if (!r.newMethod && !t.ai) " · old method" else "") +
+            (if (t.smooth > 0) " · smoothed" else "") +
             (if (t.tiled) " · seamless" else "")
         say(null)
         holder.removeAllViews()
-        val colors = if (t.tiled) listOf(t.colorFile) else listOf(t.colorFile, File(dir, MergeJob.SINGLE))
+        val colors = if (t.tiled) listOf(t.colorFile) else listOf(t.colorFile, t.singleFile)
         val others = listOf<() -> Bitmap>(
             { BitmapFactory.decodeFile(t.normalFile.path) },
             { t.heightPicture(t.onMap(t.area())) },
@@ -497,6 +508,38 @@ class ResultActivity : Activity() {
                     Toast.makeText(this, problem, Toast.LENGTH_LONG).show()
                     seamless = false
                     Seamless.set(this, false)
+                }
+                show()
+            }
+        }
+    }
+
+    /** Cuts a rotated crop and smooths the maps, as far as either is wanted. */
+    private fun prepare(r: ScanResult) {
+        holder.removeAllViews()
+        viewer = null
+        shown = null
+        shownArea = null
+        working = true
+        ready(false)
+        say((if (r.unturned) "Rotating the crop" else "Smoothing the maps") + "\nThis takes a few seconds")
+        thread {
+            val problem = try { r.prepared(); null
+            } catch (e: Exception) { e.message ?: e.toString()
+            } catch (e: OutOfMemoryError) { "Not enough memory" }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                working = false
+                if (problem != null) {
+                    // Whatever could not be done is switched off, so that the scan still shows.
+                    val now = ScanResult(dir)
+                    if (now.unturned) {
+                        now.dropTurn()
+                        toast("Rotation removed. $problem")
+                    } else {
+                        Smooth.set(dir, 0)
+                        toast("Smoothing turned off. $problem")
+                    }
                 }
                 show()
             }

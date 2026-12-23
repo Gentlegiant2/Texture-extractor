@@ -17,21 +17,27 @@ import kotlin.math.roundToInt
 /** A finished merge on disk: its sizes, its crop and its maps. With tiled, the seamless copy of them (see Seamless). */
 class ScanResult(val dir: File, val tiled: Boolean = false) {
     private val o = JSONObject(File(dir, if (tiled) Seamless.DETAILS else "merge.json").readText())
+    // AI normals: when switched on and made, its two maps stand in for the measured ones.
+    private val aiMaps = if (tiled) null else AiNormals.details(dir)
+    /** True when the normal and height maps are the AI's guess. */
+    val ai = if (tiled) o.optBoolean("ai_maps") else aiMaps != null
+    /** True when the relief was measured the new way, see MergeJob.setNewMethod. */
+    val newMethod = o.optBoolean("new_method")
     val colorFile = File(dir, if (tiled) Seamless.COLOR else MergeJob.MERGED)
-    val normalFile = File(dir, if (tiled) Seamless.NORMAL else MergeJob.NORMAL)
+    val normalFile = File(dir, if (tiled) Seamless.NORMAL else if (aiMaps != null) AiNormals.NORMAL else MergeJob.NORMAL)
     val roughFile = File(dir, if (tiled) Seamless.ROUGH else MergeJob.ROUGH)
-    private val heightFile = File(dir, if (tiled) Seamless.HEIGHT else MergeJob.HEIGHT)
+    private val heightFile = File(dir, if (tiled) Seamless.HEIGHT else if (aiMaps != null) AiNormals.HEIGHT else MergeJob.HEIGHT)
     val width = o.getInt("width")
     val height = o.getInt("height")
     val mapWidth = o.getInt("map_width")
     val mapHeight = o.getInt("map_height")
-    val heightRangeMm = o.getDouble("height_range_mm")
+    val heightRangeMm = (aiMaps ?: o).getDouble("height_range_mm")
     val mmPerMapPixel = o.getDouble("mm_per_map_pixel")
     val guessed = o.optBoolean("maps_guessed")
     val roughness = o.getDouble("roughness")
     val roughnessMeasured = o.getDouble("roughness_measured")
     /** How much steeper than in reality the normal map is. */
-    var normalStrength = o.optInt("normal_strength", 1)
+    var normalStrength = if (aiMaps != null) 1 else o.optInt("normal_strength", 1)
         private set
     /** Sweep frames that helped, 0 if there was no sweep or none could be placed. */
     val sweepUsed = o.optInt("sweep_used")
@@ -84,7 +90,7 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
     }
 
     /** Heights as an ordinary gray picture, for looking at. The darkest and lightest parts of the area set the range, but
-     *  never less than 0.3 mm, or the tiny errors of a flat surface would look like hills. */
+     *  never less than 1 mm (0.3 mm for the old method), or the tiny errors of a flat surface would look like hills. */
     fun heightPicture(area: Rect): Bitmap {
         val h = heights()
         val seen = IntArray(65536)
@@ -94,7 +100,7 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
             count++
         }
         fun at(part: Double): Int { var n = 0; for (i in seen.indices) { n += seen[i]; if (n > part * count) return i }; return 65535 }
-        val least = (0.3 / max(heightRangeMm, 0.01) * 65535).toInt()
+        val least = ((if (newMethod || ai) 1.0 else 0.3) / max(heightRangeMm, 0.01) * 65535).toInt()
         val a = at(0.002)
         val b0 = at(0.998)
         val low = if (b0 - a < least) (a + b0 - least) / 2 else a
@@ -113,6 +119,7 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
 
     /** Draws the normal map again from the heights, at another strength. Only for the scan's own maps, not a tile. */
     fun makeNormals(strength: Int) {
+        check(!ai) { "not for AI normals" }
         val b = Bitmap.createBitmap(mapWidth, mapHeight, Bitmap.Config.ARGB_8888)
         try {
             val h = RandomAccessFile(File(dir, MergeJob.HEIGHT), "r").use { it.channel.map(FileChannel.MapMode.READ_ONLY, 0, it.length()) }

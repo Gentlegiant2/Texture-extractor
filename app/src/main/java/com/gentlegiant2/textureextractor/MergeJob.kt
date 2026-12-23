@@ -17,6 +17,8 @@ class NativeMerger {
     external fun prepare(handle: Long, files: Array<String>, positions: IntArray, places: DoubleArray, optics: DoubleArray): String
     /** Adds the flash-off photos and the shine sweep. Call it before prepare. See jni.cpp for what the numbers mean. */
     external fun extras(handle: Long, darks: Array<String>, darkNumbers: DoubleArray, sweep: String, sizes: IntArray, sweepNumbers: DoubleArray, exposures: DoubleArray)
+    /** The way to measure the relief, see Merger::newMethod. Call it before prepare. */
+    external fun method(handle: Long, newMethod: Boolean)
     external fun stats(handle: Long): DoubleArray
     external fun maps(handle: Long, normal: Bitmap, height: ByteBuffer, rough: ByteBuffer): Boolean
     external fun render(handle: Long, merged: Boolean, bitmap: Bitmap): Boolean
@@ -32,7 +34,11 @@ object MergeJob {
     const val HEIGHT = "height.r16"
     private const val MAX_POSITIONS = 40
     /** Raise this when merging improves, so older results are redone when opened. */
-    private const val ENGINE = 7
+    private const val ENGINE = 8
+    /** A file of this name in a scan means the "New method" switch is off for it. */
+    private const val OLD_METHOD = "old_method"
+    /** What a merge makes that depends on the method. The color picture hardly does, so it stays where it is. */
+    private val METHOD_FILES = listOf("merge.json", NORMAL, ROUGH, HEIGHT)
 
     @Volatile private var dir: File? = null
     @Volatile private var native: NativeMerger? = null
@@ -40,6 +46,40 @@ object MergeJob {
     private val errors = HashMap<String, String>()
 
     fun isRunning(d: File) = dir == d
+
+    /** True while any scan is being merged. */
+    fun isBusy() = dir != null
+
+    fun newMethod(d: File) = !File(d, OLD_METHOD).exists()
+
+    private fun aside(d: File, newMethod: Boolean) = File(d, if (newMethod) "method_new" else "method_old")
+
+    /** Turns the New method switch of a scan. The maps of the other way are kept aside, so that going back and forth is
+     *  instant once both have been made. If they are not there yet the scan needs a merge (isReady says so). */
+    @Synchronized fun setNewMethod(d: File, on: Boolean) {
+        if (dir == d || on == newMethod(d)) return
+        val keep = aside(d, !on)
+        keep.deleteRecursively()
+        if (isReady(d)) {
+            keep.mkdirs()
+            for (name in METHOD_FILES) File(d, name).renameTo(File(keep, name))
+        }
+        File(d, "merge.json").delete()
+        val back = aside(d, on)
+        val whole = METHOD_FILES.all { File(back, it).exists() } && try {
+            JSONObject(File(back, "merge.json").readText()).optInt("engine") >= ENGINE
+        } catch (e: Exception) { false }
+        // merge.json goes last, so a result is never taken for whole before it is.
+        if (whole) for (name in METHOD_FILES.sortedBy { it == "merge.json" }) File(back, name).renameTo(File(d, name))
+        back.deleteRecursively()
+        if (on) File(d, OLD_METHOD).delete() else File(d, OLD_METHOD).createNewFile()
+    }
+
+    /** Forgets the maps kept aside, when the scan is merged afresh. */
+    fun forgetAside(d: File) {
+        aside(d, true).deleteRecursively()
+        aside(d, false).deleteRecursively()
+    }
 
     /** True when this scan has a result made by the current version. */
     fun isReady(d: File) = File(d, MERGED).exists() && try {
@@ -128,6 +168,8 @@ object MergeJob {
         val merger = NativeMerger()
         synchronized(this) { handle = merger.create(); native = merger }
         try {
+            val newMethod = newMethod(d)
+            merger.method(handle, newMethod)
             merger.extras(handle, darks.toTypedArray(), darkNumbers.toDoubleArray(), File(d, Sweep.FRAMES).path, sizes, sweepNumbers.toDoubleArray(), exposures.toDoubleArray())
             val error = merger.prepare(handle, files.toTypedArray(), positions.toIntArray(), places.toDoubleArray(), optics)
             if (error.isNotEmpty()) return error
@@ -173,7 +215,7 @@ object MergeJob {
                     .put("crop", JSONArray(s.slice(7..10).map { it.toInt() }))
                     .put("map_width", mapW).put("map_height", mapH)
                     .put("height_range_mm", s[13]).put("maps_guessed", s[14] > 0).put("mm_per_map_pixel", s[15])
-                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("sweep_used", s[19].toInt()).put("room_light", s[21]).put("normal_strength", strength).put("engine", ENGINE)
+                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("sweep_used", s[19].toInt()).put("room_light", s[21]).put("normal_strength", strength).put("new_method", newMethod).put("engine", ENGINE)
                     .put("seconds", (SystemClock.elapsedRealtime() - started) / 1000).toString())
                 // The merged image goes last, because its presence means the result is complete.
                 if (!single.renameTo(File(d, SINGLE)) || !merged.renameTo(File(d, MERGED))) return "Could not save the merged image"

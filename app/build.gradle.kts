@@ -42,3 +42,8 @@ android {
 }
 
 kotlin { jvmToolchain(17) }
+
+dependencies {
+    // AI normals (MIT license). Runs the network; see "AI normals" in CLAUDE.md before removing.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
+}

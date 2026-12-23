@@ -237,10 +237,12 @@ class ResultActivity : Activity() {
         val r = result
         if (r != null && viewer != null) {
             sheet.item(R.drawable.ic_info, "Details") { details(r) }
-            sheet.item(R.drawable.ic_strength, "Normal strength", "${r.normalStrength}×") { strengthMenu(r) }
+            if (!r.ai) sheet.item(R.drawable.ic_strength, "Normal strength", "${r.normalStrength}×") { strengthMenu(r) }
         }
         if (!waiting && !working) {
-            if (r != null) sheet.item(R.drawable.ic_refresh, "Merge again") { begin() }
+            sheet.item(R.drawable.ic_method, "New method", if (MergeJob.newMethod(dir)) "On" else "Off") { switchMethod() }
+            sheet.item(R.drawable.ic_ai, "AI normals", if (AiNormals.on(dir)) "On" else "Off") { switchAi() }    // AI normals
+            if (r != null) sheet.item(R.drawable.ic_refresh, "Merge again") { MergeJob.forgetAside(dir); begin() }
             if (MergeJob.isReady(dir) && !ExportJob.isRunning()) sheet.item(R.drawable.ic_export, "Export test data") { startExport() }
         }
         sheet.item(R.drawable.ic_trash, "Delete scan", color = Ui.DANGER) { confirmDelete() }.show()
@@ -257,9 +259,13 @@ class ResultActivity : Activity() {
         )
         if (!r.guessed) lines += if (r.roughnessMeasured < 0.005) "Shine: ${shine(r)}, one value for the whole surface"
             else "Shine: %s, measured on %.0f%% of the area and estimated elsewhere".format(shine(r), r.roughnessMeasured * 100)
-        if (r.roomLight > 0.55) lines += "Room light was %.0f%% of the light, so shine and fine relief are evened out. ".format(r.roomLight * 100) +
+        if (r.roomLight > 0.55) lines += "Room light was %.0f%% of the light, so ".format(r.roomLight * 100) +
+            (if (r.newMethod && r.roomLight >= 0.75) "shine is one value and fine relief is left flat. " else "shine and fine relief are evened out. ") +
             "Dim it or scan lower for more"
         if (r.sweepUsed > 0) lines += "Shine sweep: ${r.sweepUsed} frames used"
+        lines += "Measured with the ${if (r.newMethod) "new" else "old"} method"
+        // AI normals
+        if (t.ai) lines += "The normal and height maps shown are an AI guess from the color picture, not measured (DeepBump by Hugo Tini)"
         Sheet(this).title("Details").text(lines.joinToString("\n")).show()
     }
 
@@ -303,7 +309,50 @@ class ResultActivity : Activity() {
         }
     }
 
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+
+    /** New method: on measures the relief from the flash's own light and keeps flat things flat, off is the way before. */
+    private fun switchMethod() {
+        if (MergeJob.isBusy()) return toast("Another scan is being merged. Try again when it's done")
+        MergeJob.setNewMethod(dir, !MergeJob.newMethod(dir))
+        if (MergeJob.isReady(dir)) show() else begin()    // Instant if both ways have been made before.
+    }
+
+    // AI normals, up to the next comment.
+    private fun switchAi() {
+        val on = !AiNormals.on(dir)
+        AiNormals.set(dir, on)
+        if (!on) AiNormals.cancel(dir)
+        if (MergeJob.isReady(dir)) show()
+    }
+
+    private fun makeAi() {
+        if (!AiNormals.isRunning(dir) && !AiNormals.start(this, dir)) return toast("AI normals are being made for another scan")
+        ticker.removeCallbacks(aiTick)
+        aiTick.run()
+    }
+
+    private val aiTick: Runnable = object : Runnable {
+        override fun run() {
+            if (AiNormals.isRunning(dir)) {
+                notice.text = (if (AiNormals.downloading) "Downloading the AI model" else "Making AI normals") + ", ${AiNormals.progress}%"
+                notice.visibility = View.VISIBLE
+                ticker.postDelayed(this, 300)
+                return
+            }
+            notice.visibility = View.GONE
+            val problem = AiNormals.takeProblem(dir)
+            if (problem != null) {
+                AiNormals.set(dir, false)
+                toast("AI normals turned off. $problem")
+            } else if (!waiting && !working && AiNormals.on(dir) && MergeJob.isReady(dir) &&
+                (AiNormals.details(dir) != null || AiNormals.stopped)) show()
+        }
+    }
+
+    // The merge.
     private fun begin() {
+        AiNormals.cancel(dir)    // AI normals: the picture they are made from is about to change.
         if (!MergeJob.start(dir)) {
             if (viewer != null) Toast.makeText(this, "Another scan is being merged. Try again when it's done", Toast.LENGTH_LONG).show()
             else {
@@ -360,7 +409,9 @@ class ResultActivity : Activity() {
         shownArea = r.area()
         val area = t.area()
         subtitle.text = "${area.width()} × ${area.height()} · " +
-            (if (r.guessed) "relief guessed" else "relief %.1f mm · %s".format(r.heightRangeMm, shine(r))) +
+            (if (t.ai) "AI normals · " else if (r.guessed) "relief guessed" else "relief %.1f mm · ".format(r.heightRangeMm)) +
+            (if (r.guessed && !t.ai) "" else shine(r)) +
+            (if (!r.newMethod && !t.ai) " · old method" else "") +
             (if (t.tiled) " · seamless" else "")
         say(null)
         holder.removeAllViews()
@@ -379,6 +430,7 @@ class ResultActivity : Activity() {
             holder.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         ready(true)
+        if (AiNormals.on(dir) && !r.ai) makeAi()    // AI normals
     }
 
     /** Cutting the tile takes a few seconds, so it happens in the background. */
@@ -441,6 +493,7 @@ class ResultActivity : Activity() {
             Toast.makeText(this, "This scan is being merged right now", Toast.LENGTH_SHORT).show()
             return
         }
+        AiNormals.cancel(dir)    // AI normals
         Sheet(this).title("Delete this scan?")
             .text("The scan and its photos will be removed. This can't be undone. Pictures already saved to the gallery stay.")
             .confirm("Delete", Ui.DANGER) {
@@ -488,7 +541,7 @@ class ResultActivity : Activity() {
         saveTool.name("Saving")
         thread {
             val message = try {
-                val name = "texture-${dir.name}" + if (r.tiled) "-seamless" else ""
+                val name = "texture-${dir.name}" + (if (r.ai) "-ai" else "") + (if (r.tiled) "-seamless" else "")
                 val picture = r.area()
                 val whole = picture == r.full
                 val look = ColorLook.of(dir)

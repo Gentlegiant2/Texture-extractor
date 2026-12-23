@@ -64,6 +64,12 @@ public:
     void maps(uint8_t* rgba, size_t strideBytes, uint16_t* height, uint8_t* rough) const;
     std::atomic<int> progress{0};      // 0 to 1000
     std::atomic<bool> cancelled{false};
+    /** Set before prepare. The new way measures relief from the flash's own light (the flash-off photo taken away) and
+     *  leaves it flat where the room drowns the flash. Off measures it as version 0.16 did. */
+    bool newMethod = true;
+    /** Heights, in pixels, that best agree with these slopes (rise per pixel to the right and downwards), pulled towards
+     *  flat by "sure". Only the AI normals use this from outside (ai.h). */
+    static std::vector<float> integrateSlopes(std::vector<float> gx, std::vector<float> gy, int w, int h, float sure);
 private:
     struct Impl;
     std::unique_ptr<Impl> p;

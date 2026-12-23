@@ -49,7 +49,8 @@ object Seamless {
     fun isReady(r: ScanResult): Boolean = try {
         val o = JSONObject(File(r.dir, DETAILS).readText())
         o.optInt("tile_version") == VERSION && o.optString("tile_area") == r.area().flattenToString() &&
-            o.optLong("tile_source") == r.colorFile.lastModified() && o.optInt("normal_strength", 1) == r.normalStrength
+            o.optLong("tile_source") == r.colorFile.lastModified() && o.optInt("normal_strength", 1) == r.normalStrength &&
+            o.optBoolean("ai_maps") == r.ai && o.optBoolean("new_method") == r.newMethod
     } catch (e: Exception) { false }
 
     /** r is the scan's own result, not a tile. Takes a few seconds. */
@@ -105,6 +106,7 @@ object Seamless {
             check(tiler.heights(plan, from, map.width(), map.height(), to)) { "cutting the height map failed" }
             save(File(r.dir, HEIGHT)) { out -> while (to.hasRemaining()) out.channel.write(to) }
 
+            json.put("height_range_mm", r.heightRangeMm).put("normal_strength", r.normalStrength).put("ai_maps", r.ai)
             json.put("width", size[0]).put("height", size[1]).put("map_width", mapSize[0]).put("map_height", mapSize[1])
                 .put("crop", JSONArray(listOf(0, 0, size[0], size[1])))
                 .put("tile_version", VERSION).put("tile_area", area.flattenToString()).put("tile_source", source)

@@ -448,6 +448,7 @@ struct Frame {
     Flow flow;                        // Local corrections, relative to (ox, oy).
     const Bend* bend = nullptr;
     std::vector<float> gain[3];       // Evens out this frame's lighting, per canvas cell.
+    std::shared_ptr<const Img> flash; // New method: how much of each spot's light came from the flash, at quarter size.
 
     inline void toFrame(float hx, float hy, float& u, float& v) const {
         float fx, fy;
@@ -513,6 +514,7 @@ struct Merger::Impl {
     float flashTrust = 1;
     double focalHalf = 1414;
     double refDistanceMm = 150;
+    bool newMethod = true;
     double color[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     std::vector<float> curve;
 
@@ -1256,7 +1258,7 @@ struct Merger::Impl {
             usual[used[k]] = smooth(a, 1.2f);
         });
         parallel(CH, 64, [&](int y) {
-            struct Sum { float w, x, y, xx, yy, xy, v, vx, vy; };
+            struct Sum { float w, x, y, xx, yy, xy, v, vx, vy, flash; };
             static thread_local std::vector<Sum> sum;
             sum.assign(CW, Sum{});
             for (int i : used) {
@@ -1299,6 +1301,7 @@ struct Merger::Impl {
                     Sum& s = sum[x];
                     s.w += w; s.x += w * sx; s.y += w * sy; s.xx += w * sx * sx; s.yy += w * sy * sy; s.xy += w * sx * sy;
                     s.v += w * value; s.vx += w * value * sx; s.vy += w * value * sy;
+                    if (f.flash) s.flash += w * value * f.flash->bilinear(u / 2 - 0.25f, v / 2 - 0.25f);
                 }
             }
             for (int x = 0; x < CW; x++) {
@@ -1310,12 +1313,20 @@ struct Merger::Impl {
                 const float xx = s.xx - s.w * mx * mx + hold, yy = s.yy - s.w * my * my + hold, xy = s.xy - s.w * mx * my;
                 const float vx = (s.vx - mx * s.v) / mv, vy = (s.vy - my * s.v) / mv;
                 const float det = xx * yy - xy * xy;
-                const float bx = (yy * vx - xy * vy) / det, by = (xx * vy - xy * vx) / det;
+                float bx = (yy * vx - xy * vy) / det, by = (xx * vy - xy * vx) / det;
                 // Brightness if the light came from straight above.
-                const float flat = std::clamp(1 - bx * mx - by * my, 0.4f, 2.5f);
+                float flat = std::clamp(1 - bx * mx - by * my, 0.4f, 2.5f);
+                evenLight.at(x, y) = std::clamp(flat, 0.7f, 1.4f);
+                // Room light stays the same from shot to shot and only waters down the differences. New method: compare
+                // them with the flash's part of the brightness alone. The color keeps the correction from above.
+                if (s.flash > 0) {
+                    const float undo = std::min(s.v / s.flash, 4.f);
+                    bx *= undo;
+                    by *= undo;
+                    flat = std::clamp(1 - bx * mx - by * my, 0.4f, 2.5f);
+                }
                 gx.at(x, y) = std::clamp(-bx / flat, -2.f, 2.f);
                 gy.at(x, y) = std::clamp(-by / flat, -2.f, 2.f);
-                evenLight.at(x, y) = std::clamp(flat, 0.7f, 1.4f);
             }
         });
     }
@@ -1387,7 +1398,7 @@ struct Merger::Impl {
         }
         // With a sweep the relief is put together later, and calmed there.
         auto calm = [&] {
-            const float c = swept() ? 1 : std::max(0.2f, flashTrust);
+            const float c = swept() ? 1 : newMethod ? flashTrust : std::max(0.2f, flashTrust);
             if (c < 1) for (Img* g : {&gx, &gy}) for (float& v : g->d) v *= c;
         };
         calm();
@@ -1911,6 +1922,32 @@ struct Merger::Impl {
         if (all.empty()) return 0;
         std::nth_element(all.begin(), all.begin() + all.size() / 2, all.end());
         return all[all.size() / 2];
+    }
+
+    // New method. The flash-off photo shows what the room gave each spot, so the rest came from the flash. It is kept as a
+    // smooth share of the brightness, which adds no noise and does not mind the hand moving between the two pictures. All
+    // positions need one, or none get it.
+    void flashMaps(const std::vector<Shot>& shots, const SweepFile& sweep, const std::vector<int>& heads) {
+        const int qw = hw / 2, qh = hh / 2;
+        std::map<int, std::shared_ptr<const Img>> maps;
+        for (auto& d : sweep.darks) for (int i : heads) if (frames[i].used && frames[i].position == d.position) {
+            Dng r;
+            std::string error;
+            if (!r.open(d.file, error) || (r.w & ~1) != w || (r.h & ~1) != h) continue;
+            Img lit = quarterGreen(*frames[i].raw, qw, qh), dark = quarterGreen(r, qw, qh);
+            const float level = d.exposure > 0 && shots[i].exposure > 0 ? (float)(d.exposure / shots[i].exposure) : 1;
+            for (size_t k = 0; k < lit.d.size(); k++) {
+                if (lit.d[k] < 0 || dark.d[k] < 0) lit.d[k] = dark.d[k] = 0;    // Blown out.
+                else dark.d[k] /= level;
+            }
+            lit = box(box(lit, 12), 12);
+            dark = box(box(dark, 12), 12);
+            auto share = std::make_shared<Img>(qw, qh, 1.f);
+            for (size_t k = 0; k < lit.d.size(); k++) if (lit.d[k] > 1e-5f) share->d[k] = std::clamp(1 - dark.d[k] / lit.d[k], 0.02f, 1.f);
+            maps[d.position] = share;
+        }
+        for (int i : heads) if (frames[i].used && !maps.count(frames[i].position)) return;
+        for (auto& f : frames) if (maps.count(f.position)) f.flash = maps[f.position];
     }
 
     // Enough sweep frames found their place to measure from.
@@ -2819,7 +2856,7 @@ struct Merger::Impl {
         fineRelief(toPlane, known, share, fine);
         const Img all = broadShape(used, pose, toPlane);
         relief = Img(CW, CH);
-        const float calm = std::max(0.2f, flashTrust);    // Parallax is plain geometry and needs no calming.
+        const float calm = newMethod ? flashTrust : std::max(0.2f, flashTrust);    // Parallax is plain geometry and needs no calming.
         parallel(CH, 64, [&](int y) {
             for (int x = 0; x < CW; x++)
                 relief.at(x, y) = all.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f) + calm * (2 * fine.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f) +
@@ -2997,6 +3034,13 @@ struct Merger::Impl {
         std::sort(v.begin(), v.end());
         heightLow = v[(size_t)((v.size() - 1) * 0.0005)];
         heightHigh = std::max(v[(size_t)((v.size() - 1) * 0.9995)], heightLow + 0.01f);
+        // A flat surface must come out an even middle gray, not its tiny errors stretched from black to white.
+        const float least = (float)(0.3 / stats.mmPerMapPixel);
+        if (newMethod && heightHigh - heightLow < least) {
+            const float mid = (heightHigh + heightLow) / 2;
+            heightLow = mid - least / 2;
+            heightHigh = mid + least / 2;
+        }
         stats.heightRange = (heightHigh - heightLow) * stats.mmPerMapPixel;
         std::vector<float> s;
         for (int y = 2; y < CH - 2; y += 5) for (int x = 2; x < CW - 2; x += 5)
@@ -3283,6 +3327,13 @@ struct Merger::Impl {
     }
 };
 
+std::vector<float> Merger::integrateSlopes(std::vector<float> gx, std::vector<float> gy, int w, int h, float sure) {
+    Img x(w, h), y(w, h);
+    x.d = std::move(gx);
+    y.d = std::move(gy);
+    return Impl::integrate(x, y, Img(w, h), Img(w, h, sure)).d;
+}
+
 Merger::Merger() : p(new Impl) {}
 Merger::~Merger() = default;
 const MergeStats& Merger::stats() const { return p->stats; }
@@ -3384,6 +3435,8 @@ std::string Merger::prepare(const std::vector<Shot>& shots, const Lens& lens, co
     m.judge();
     m.stats.roomShare = m.roomShare(shots, sweep, heads);
     m.flashTrust = (float)std::clamp((0.75 - m.stats.roomShare) / 0.25, 0.0, 1.0);
+    m.newMethod = newMethod;
+    if (newMethod && m.flashTrust > 0 && m.stats.roomShare > 0.05) m.flashMaps(shots, sweep, heads);
     if (sweep.frames.size() >= 15) {
         m.addSweep(shots, sweep, heads, spots, R, focalPx, cancelled, progress);
         if (cancelled) return "Stopped";

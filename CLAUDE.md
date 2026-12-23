@@ -1,6 +1,6 @@
 # Texture Extractor
 
-Android app (Kotlin, no extra libraries yet) that scans real surfaces into high resolution
+Android app (Kotlin; one extra library, only for the AI normals) that scans real surfaces into high resolution
 textures with normal and height maps. Target phone: Galaxy S26 Ultra.
 
 ## Decisions
@@ -26,7 +26,7 @@ roughness and relief from the sweep, room light and glare removed, flat stays fl
 video-style sweep, photographed surroundings in 3D, seamless tiling (0.10) -> new look and Layers icon, manual crop,
 repeat slider, rotate and blur the surroundings (0.11, works on the phone) -> 3D menu that swipes away,
 seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro names (0.14) -> color settings in the 3D view (0.15) ->
-level guide, far scans in a lit room (0.16)
+level guide, far scans in a lit room (0.16) -> New method and AI normals switches (0.17)
 
 ## Level guide (Level.kt, LevelView.kt)
 A spirit level over the preview, from the game rotation vector. The way to hold the phone is taken at Set height (Macro:
@@ -41,6 +41,36 @@ its light from the room: shine came out as blobs and relief as streaks. Since 0.
 - The app warns while scanning when a flash-off frame is over 0.55 as bright as a lit one.
 - The merge measures the room's share (`room_light` in merge.json). From 0.5 to 0.75 it fades shine to one value and calms
   fine relief. Close scans (share about 0.2) are unaffected.
+
+## New method switch (0.17)
+Per scan, in the result screen's menu, on unless a file `old_method` is there. Off measures exactly as 0.16 did (maps were
+byte for byte the same on the real scans). On:
+- The flash-off photos give the share of each spot's light that was the flash's (`flashMaps`, smooth). Brightness
+  differences are compared with that part alone (`shading`). Simulated with 45% room light: fine relief 0.73 of true depth
+  instead of 0.44.
+- Where the room drowns the flash (share over 0.75) measured fine relief is left out altogether, not just calmed.
+- The height picture and view never stretch less than 1 mm over black to white.
+The maps of the other method are kept in `method_new/` or `method_old/`, so switching back is instant (`MergeJob`).
+The first real far scan (room 0.86) comes out flat: its shading was reflections and the phone's shadow, two halves of its
+photos agreed only 0.1 to 0.16 (0.93 on a clean simulation).
+
+## AI normals (0.17), and how to take them out
+Off by default. DeepBump (Hugo Tini) guesses normals from the color picture, `ai.h` joins the 256 px tiles (rims thrown
+away, the network's per-tile lean removed) and integrates heights with a strong pull to flat, or they drift into hills.
+Writes `ai_normal.png`, `ai_height.r16`, `ai.json`, never over the measured maps. A marker file `ai_on` is the switch.
+It is a guess: stains and print can turn into dents.
+
+License: DeepBump and its model are GPL-3.0. Neither is in this repo or in the APK: the phone downloads the model from a
+fixed commit on DeepBump's GitHub on first use (size and SHA-256 checked). None of its code is used. ONNX Runtime is MIT.
+So nothing GPL needs removing for the code to go private. (Not legal advice.) Keep it that way: never commit the model.
+
+To remove the AI part:
+1. Delete `AiNormals.kt`, `cpp/ai.h`, `cpp/ai_jni.cpp`, `res/drawable/ic_ai.xml`.
+2. `CMakeLists.txt`: take `ai_jni.cpp` out of `add_library`. `merge.h` and `merge.cpp`: delete `integrateSlopes`.
+3. `app/build.gradle.kts`: delete the `dependencies` block. `AndroidManifest.xml`: delete the INTERNET permission.
+4. Everything else is marked `AI normals` or uses `ai` / `AiNormals`: `ResultActivity.kt` (menu row, `switchAi`, `makeAi`,
+   `aiTick`, subtitle, details, save name), `ScanResult.kt` (`aiMaps`, `ai`), `Seamless.kt` (`ai_maps`).
+5. Phones still hold `files/deepbump256.onnx` and the `ai_*` files in scans: have one version delete them on start.
 
 ## To do
 - Tracker: use the gyro to correct for tilt and twist, and log match score and gyro readings during scans to see why

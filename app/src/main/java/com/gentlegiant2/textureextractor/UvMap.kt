@@ -39,7 +39,7 @@ data class Place(val x: Double = 0.0, val y: Double = 0.0, val size: Double = 1.
         fun snap(degrees: Double): Double {
             val turn = ((degrees % 360) + 540) % 360 - 180
             val square = (turn / 90).roundToInt() * 90.0
-            return if (abs(turn - square) < 5) square else turn
+            return if (abs(turn - square) < 3) square else turn
         }
     }
 }

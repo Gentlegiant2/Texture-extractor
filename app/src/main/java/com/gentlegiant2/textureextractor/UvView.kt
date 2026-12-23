@@ -235,6 +235,11 @@ class UvView(context: Context, private val picked: (Int) -> Unit, private val mo
     private var grabbed: Pair<Int, List<Int>>? = null
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
 
+    private companion object {
+        /** Degrees two fingers must turn before the part follows. */
+        const val TWIST = 4f
+    }
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
         // Dragging here must not pull the menu down.
         if (e.actionMasked == MotionEvent.ACTION_DOWN) parent.requestDisallowInterceptTouchEvent(true)
@@ -273,7 +278,7 @@ class UvView(context: Context, private val picked: (Int) -> Unit, private val mo
                     angle = now
                     twisted += d
                     // Only after a clear twist, or every pinch would turn it a little. The screen's y points down.
-                    if (kotlin.math.abs(twisted) > 9) turn = -(twisted - 9 * kotlin.math.sign(twisted))
+                    if (kotlin.math.abs(twisted) > TWIST) turn = -(twisted - TWIST * kotlin.math.sign(twisted))
                 }
                 val grow = if (fingers > 1 && apart > 0) gap / apart else 1f
                 val dx = (mx - fromX) / k * span

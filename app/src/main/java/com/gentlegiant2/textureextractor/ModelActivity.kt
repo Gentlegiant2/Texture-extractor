@@ -286,6 +286,7 @@ class ModelActivity : Activity() {
         pull.tuck(savedInstanceState?.getBoolean("tucked") ?: false, animate = false)
         setContentView(FrameLayout(this).apply {
             setBackgroundColor(Ui.BG)
+            isMotionEventSplittingEnabled = false    // A second finger stays with whatever the first one touched.
             addView(surface, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
             addView(note, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
@@ -386,6 +387,8 @@ class ModelActivity : Activity() {
             surface.requestRender()
         }
         uv.tint(colors)
+        // Once one finger is on the editor, the other may land outside it.
+        isMotionEventSplittingEnabled = false
         addView(uv, LinearLayout.LayoutParams(MATCH_PARENT, dp(230)).apply { topMargin = dp(10) })
         addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL

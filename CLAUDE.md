@@ -234,6 +234,14 @@ The menu is a `PullSheet` lying over the full screen 3D view: swipe it down to l
 as the menu while up, and nothing fades. `Renderer.raise` moves the
 shape up to stay clear of it. Seamless On/Off, at the top of Material, is the same stored setting as the result screen's button.
 
+## UV editor (UvMap.kt, UvView.kt)
+The 3D menu's UV tab shows the texture with the outlines of the shape's parts (`Models.parts`: six cube faces, the vase's
+outside, inside and base, one each for sphere and plane). A part is moved, resized and turned as a whole, never single
+points (the owner doesn't want that). `Place` per part, kept per scan in `uv.json`; offsets are in scan widths, so they
+survive Seamless on/off. `UvMap.matrix` gives the one transform that both the vertex shader and the editor use. The mesh is
+drawn part by part (`Mesh.ends`), and `uLean` turns the normal map with a turned part. Preview only: exports don't use it.
+`UvMap` is plain Kotlin and testable off the phone.
+
 ## Color settings (ColorLook.kt, color.h)
 Brightness, contrast, saturation, warmth and sharpness, set under Color in the 3D menu and kept per scan in `color.json`.
 The scan's files never change. The same matrix runs in `model.frag`, on the result screen (a color filter, without the

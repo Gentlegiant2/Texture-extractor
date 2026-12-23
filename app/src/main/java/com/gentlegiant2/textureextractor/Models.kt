@@ -16,7 +16,11 @@ import kotlin.math.sqrt
  * vertex: near 0 on the cube's edges, so its faces stay joined. Texture positions are in model
  * units, so the mesh does not depend on how often the texture repeats.
  */
-class Mesh(val vertices: FloatArray, val indices: IntArray)
+/** ends: where each part's indices stop, in the order of Models.parts. */
+class Mesh(val vertices: FloatArray, val indices: IntArray, val ends: IntArray = intArrayOf(indices.size))
+
+/** One piece of a shape's unwrap: a rectangle of texture positions from (0, 0) to (width, height). */
+class Part(val name: String, val width: Double, val height: Double)
 
 object Models {
     const val STRIDE = 12
@@ -37,13 +41,23 @@ object Models {
 
     private const val BALL = 1.05
     private const val NECK = 0.62
+    private const val WALL = 2.75
+    private const val LINING = 0.9
+    private const val FOOT = 0.4
+
+    fun parts(index: Int, aspect: Double): List<Part> = when (index) {
+        0 -> listOf("Front", "Right", "Back", "Left", "Top", "Bottom").map { Part(it, 2 * HALF, 2 * HALF) }
+        1 -> listOf(Part("Sphere", 2 * PI * BALL, PI * BALL))
+        2 -> listOf(Part("Plane", SPAN, SPAN / aspect))
+        else -> listOf(Part("Outside", 2 * PI * NECK, WALL), Part("Inside", 2 * PI * NECK, LINING), Part("Base", 2 * PI * NECK, FOOT))
+    }
 
     /** The texture position on a shape that shows the middle of the texture: the front, halfway up. */
     fun center(index: Int, aspect: Double): Pair<Double, Double> = when (index) {
         0 -> HALF to HALF
         1 -> PI * BALL to PI * BALL / 2
         2 -> SPAN / 2 to SPAN / aspect / 2
-        else -> PI * NECK to 2.75 / 2
+        else -> PI * NECK to WALL / 2
     }
 
     /**
@@ -96,18 +110,21 @@ object Models {
         return Mesh(out, idx)
     }
 
+    /** One mesh out of several, each of which stays a part of its own. */
     private fun join(parts: List<Mesh>): Mesh {
         val v = FloatArray(parts.sumOf { it.vertices.size })
         val i = IntArray(parts.sumOf { it.indices.size })
         var a = 0
         var b = 0
-        for (p in parts) {
+        val ends = IntArray(parts.size)
+        for ((n, p) in parts.withIndex()) {
             val base = a / STRIDE
             p.vertices.copyInto(v, a)
             for (q in p.indices) i[b++] = q + base
             a += p.vertices.size
+            ends[n] = b
         }
-        return Mesh(v, i)
+        return Mesh(v, i, ends)
     }
 
     private const val HALF = 0.78
@@ -161,10 +178,10 @@ object Models {
             return V(r * sin(t), curve(h, b), r * cos(t))
         }
         val around = 2 * PI * NECK
-        val outside = sheet(360, 240, around, 2.75) { a, b -> wall(a, b, 0.0) }
+        val outside = sheet(360, 240, around, WALL) { a, b -> wall(a, b, 0.0) }
         // The inside runs from the lip down, which keeps it facing the viewer.
-        val inside = sheet(360, 60, around, 0.9) { a, b -> wall(a, 1 - 0.45 * b, 0.05 * minOf(1.0, b * 12)) }
-        val base = sheet(120, 12, around, 0.4) { a, b ->
+        val inside = sheet(360, 60, around, LINING) { a, b -> wall(a, 1 - 0.45 * b, 0.05 * minOf(1.0, b * 12)) }
+        val base = sheet(120, 12, around, FOOT) { a, b ->
             val t = 2 * PI * (a - 0.5)
             V(0.40 * b * sin(t), -1.15, 0.40 * b * cos(t))
         }
@@ -191,12 +208,14 @@ object Models {
             return m
         }
         fun side(at: (Double, Double) -> V) = plain(sheet(1, 1, 1.0, 1.0, { _, _ -> 0.0 }, at))
-        return join(listOf(front,
+        val whole = join(listOf(front,
             side { a, b -> V((1 - 2 * a) * x, (2 * b - 1) * y, -z) },
             side { a, b -> V(x, (2 * b - 1) * y, -z * a) },
             side { a, b -> V(-x, (2 * b - 1) * y, -z * (1 - a)) },
             side { a, b -> V((2 * a - 1) * x, y, -z * b) },
             side { a, b -> V((2 * a - 1) * x, -y, -z * (1 - b)) },
         ))
+        // The bare sides are no part of the unwrap, and go along with the front.
+        return Mesh(whole.vertices, whole.indices)
     }
 }

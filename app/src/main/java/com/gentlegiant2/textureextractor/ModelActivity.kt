@@ -16,7 +16,9 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -98,7 +100,9 @@ class ModelActivity : Activity() {
 
     /** span is how many times as wide as the scan the texture is: more than 1 for a seamless tile. */
     private class Maps(val color: Bitmap, val normal: Bitmap, val rough: Bitmap, val height: ByteBuffer, val hw: Int, val hh: Int,
-                       val aspect: Double, val liftPerWidth: Double, val span: Double, val tiled: Boolean)
+                       val aspect: Double, val liftPerWidth: Double, val span: Double, val tiled: Boolean,
+                       /** A small copy of the color picture, for the UV editor. */
+                       val preview: Bitmap)
 
     private lateinit var surface: GLSurfaceView
     private lateinit var note: TextView
@@ -106,6 +110,11 @@ class ModelActivity : Activity() {
     private lateinit var seamlessChoice: Segmented
     private lateinit var turnSlider: Slider
     private lateinit var blurSlider: Slider
+    private lateinit var uv: UvView
+    private val uvNames = ArrayList<Button>()
+    private lateinit var uvRow: LinearLayout
+    /** The layout of each shape's parts on the texture. */
+    private lateinit var layouts: List<List<Place>>
     private val renderer by lazy {
         fun text(name: String) = assets.open(name).bufferedReader().use { it.readText() }
         Renderer(text("model.vert"), text("model.frag"), text("sky.vert"), text("sky.frag")) { problem ->
@@ -139,6 +148,8 @@ class ModelActivity : Activity() {
         dir = File(intent.getStringExtra(ResultActivity.DIR)!!)
         colors = ColorLook.of(dir)
         renderer.tune = colors
+        layouts = UvFile.load(dir)
+        renderer.layouts = layouts
 
         surface = object : GLSurfaceView(this) {
             private var x = 0f
@@ -209,6 +220,7 @@ class ModelActivity : Activity() {
             if ((i == PLANE) != (shape == PLANE)) if (i == PLANE) renderer.face(15f, -28f) else renderer.face(25f, 35f)
             shape = i
             renderer.recenter()
+            showParts(0)
             rebuild()
         }
         shapes.selected = shape
@@ -222,7 +234,7 @@ class ModelActivity : Activity() {
         }
         val material = materialPane()
         val lighting = lightingPane()
-        val pages = listOf(material, lighting, colorPane())
+        val pages = listOf(material, lighting, colorPane(), uvPane())
         val panes = FrameLayout(this).apply {
             // Hidden ones are still measured, so that switching does not resize the 3D view.
             for (page in pages) addView(page)
@@ -237,7 +249,7 @@ class ModelActivity : Activity() {
             }
             for ((i, page) in pages.withIndex()) page.visibility = if (i == tab) View.VISIBLE else View.INVISIBLE
         }
-        for ((i, name) in listOf("Material", "Lighting", "Color").withIndex()) {
+        for ((i, name) in listOf("Material", "Lighting", "Color", "UV").withIndex()) {
             val text = label(name, 14f, medium = true).apply { gravity = Gravity.CENTER }
             val line = View(this).apply { background = rounded(Ui.ACCENT, dp(1)) }
             tabViews += text to line
@@ -281,6 +293,7 @@ class ModelActivity : Activity() {
         })
         surround()
         pickScene(scene)
+        showParts(savedInstanceState?.getInt("part") ?: 0)
         load()
     }
 
@@ -290,6 +303,7 @@ class ModelActivity : Activity() {
         super.onSaveInstanceState(out)
         out.putInt("shape", shape)
         out.putInt("tab", currentTab())
+        out.putInt("part", uv.chosen)
         out.putBoolean("tucked", pull.tucked)
         out.putBoolean("seamless", seamless)
     }
@@ -307,6 +321,7 @@ class ModelActivity : Activity() {
         fun size(v: Int) = 10.0.pow((v - 100) / 100.0)
         addView(Slider(context, "Texture size", 200, 100, { "%.0f%%".format(size(it) * 100) }) {
             renderer.zoom = size(it).toFloat()
+            uv.zoom = size(it)
             surface.requestRender()
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
         // Relief at 100% and shine in the middle are what was measured.
@@ -342,6 +357,7 @@ class ModelActivity : Activity() {
             val slider = Slider(context, name, 100 - least, now - least, ::amount) {
                 colors = set(it + least)
                 renderer.tune = colors
+                uv.tint(colors)
                 surface.requestRender()
             }.oneLine()
             sliders += slider to -least
@@ -354,6 +370,62 @@ class ModelActivity : Activity() {
         setting("Sharpness", 0, colors.sharpness) { colors.copy(sharpness = it) }
         addView(pill("Reset", Ui.RAISED, Ui.TEXT, 36, 18, 13f) { for ((slider, rest) in sliders) slider.progress = rest },
             LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)).apply { topMargin = dp(10); gravity = Gravity.END })
+    }
+
+    private fun uvPane() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        uvRow = LinearLayout(context)
+        addView(HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(uvRow)
+        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(34)))
+        uv = UvView(context, { markPart() }) { places ->
+            layouts = layouts.mapIndexed { i, was -> if (i == shape) places else was }
+            renderer.layouts = layouts
+            surface.requestRender()
+        }
+        uv.tint(colors)
+        addView(uv, LinearLayout.LayoutParams(MATCH_PARENT, dp(230)).apply { topMargin = dp(10) })
+        addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label("Drag to move · pinch or twist with two", 12f, Ui.DIM), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(pill("Reset", Ui.RAISED, Ui.TEXT, 36, 18, 13f) {
+                layouts = layouts.mapIndexed { i, was -> if (i != shape) was else was.mapIndexed { k, place ->
+                    if (uv.chosen < 0 || uv.chosen == k) Place() else place
+                } }
+                renderer.layouts = layouts
+                uv.edit(shape, layouts[shape])
+                surface.requestRender()
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+    }
+
+    /** Lists the shape's parts, and All when there is more than one, and picks one to edit. */
+    private fun showParts(part: Int) {
+        val parts = Models.parts(shape, 1.0)
+        uvRow.removeAllViews()
+        uvNames.clear()
+        val names = parts.map { it.name } + if (parts.size > 1) listOf("All") else emptyList()
+        for ((i, name) in names.withIndex()) {
+            val button = pill(name, Ui.BG, Ui.DIM, 34, 17, 13f) {
+                uv.chosen = if (i < parts.size) i else -1
+                markPart()
+            }
+            uvNames += button
+            uvRow.addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, dp(34)).apply { rightMargin = dp(6) })
+        }
+        uv.chosen = if (part < 0 && parts.size > 1) -1 else part.coerceIn(0, parts.size - 1)
+        uv.edit(shape, layouts[shape])
+        markPart()
+    }
+
+    private fun markPart() {
+        for ((i, button) in uvNames.withIndex()) {
+            val on = i == if (uv.chosen < 0) uvNames.size - 1 else uv.chosen
+            button.isSelected = on
+            button.background = pressable(rounded(if (on) Ui.TEXT else Ui.BG, dp(17)), dp(17))
+            button.setTextColor(if (on) Ui.BG else Ui.DIM)
+        }
     }
 
     private fun lightingPane() = LinearLayout(this).apply {
@@ -503,13 +575,20 @@ class ModelActivity : Activity() {
             height.position(0)
             // Real size: the scan distance and the lens give millimeters per pixel.
             val widthMm = map.width() * r.mmPerMapPixel
-            val m = Maps(color, normal, rough, height, w, h, area.width() / area.height().toDouble(), r.heightRangeMm / widthMm, area.width() / own.area().width().toDouble(), r.tiled)
+            val m = Maps(color, normal, rough, height, w, h, area.width() / area.height().toDouble(), r.heightRangeMm / widthMm, area.width() / own.area().width().toDouble(), r.tiled, small(color))
             runOnUiThread { if (id == loading) { maps = m; rebuild() } }
         } catch (e: Exception) {
             runOnUiThread { if (id == loading) failed(tile, "Could not load the maps: ${e.message ?: e}") }
         } catch (e: OutOfMemoryError) {
             runOnUiThread { if (id == loading) failed(tile, "Not enough memory. Close other apps and try again") }
         }
+    }
+
+    private fun small(b: Bitmap): Bitmap {
+        val s = min(1f, 1024f / max(b.width, b.height))
+        val out = if (s == 1f) b else Bitmap.createScaledBitmap(b, max(1, (b.width * s).roundToInt()), max(1, (b.height * s).roundToInt()), true)
+        out.setHasMipMap(true)    // Many repeats of it may be squeezed into the editor.
+        return out
     }
 
     /** A tile that cannot be made is switched off again, so that the scan itself still shows. */
@@ -529,6 +608,8 @@ class ModelActivity : Activity() {
             val mesh = Models.build(index, m.aspect)
             runOnUiThread {
                 if (id != building) return@runOnUiThread
+                uv.setPicture(m.preview, m.aspect, m.span, m.tiled)
+                uv.edit(index, layouts[index])
                 if (note.text.toString() == "Loading") {
                     say("Drag to turn · two fingers to move, zoom or twist")
                     note.animate().alpha(0f).setStartDelay(3500).setDuration(600)
@@ -547,6 +628,7 @@ class ModelActivity : Activity() {
     override fun onResume() { super.onResume(); surface.onResume() }
     override fun onPause() {
         colors.save(dir)    // The result screen reads them when it comes back.
+        UvFile.save(dir, layouts)
         surface.onPause()
         super.onPause()
     }
@@ -561,7 +643,10 @@ class ModelActivity : Activity() {
         @Volatile var distance = 4.2f
         /** How big the texture is shown, 1 being the scan once across a side of the cube. */
         @Volatile var zoom = 1f
+        /** Where each shape's parts lie on the texture. */
+        @Volatile var layouts: List<List<Place>> = emptyList()
         private var span = 1.0
+        private var ends = IntArray(0)
         /** How far the surroundings are turned from where they start, in radians. */
         @Volatile var turnAround = 0f
         /** How far out of focus the background is, 0 to 1. */
@@ -712,6 +797,7 @@ class ModelActivity : Activity() {
                     at += size * 4
                 }
                 count = mesh.indices.size
+                ends = mesh.ends
             }
             if (program != 0) pendingMesh?.invoke()
         }
@@ -814,12 +900,10 @@ class ModelActivity : Activity() {
             projection[9] = -raise
             Matrix.setLookAtM(view, 0, x, y, distance, x, y, 0f, 0f, 1f, 0f)
             Matrix.multiplyMM(both, 0, projection, 0, view, 0)
-            // Repeats per model unit. Going around a sphere or vase they are rounded to fit.
             // A seamless tile is wider than the scan, and takes that much more room, so the surface keeps its size.
-            val copies = 1 / (zoom * span)    // Across a side of the cube.
+            val size = zoom.toDouble()
+            val copies = 1 / (size * span)    // Across a side of the cube.
             val across = copies / Models.SPAN
-            val up = across * shapeAspect
-            val round = Models.around(shape, across, tiled)
             glUniformMatrix4fv(at("uViewProjection"), 1, false, both, 0)
             glUniformMatrix3fv(at("uTurn"), 1, false, turned, 0)
             glUniform3fv(at("uLight"), 1, light, 0)
@@ -828,16 +912,9 @@ class ModelActivity : Activity() {
             glUniformMatrix3fv(at("uEnvTurn"), 1, false, spin, 0)
             if (around != null) glUniform3fv(at("uSH"), 9, around.matte, 0)
             glUniform1i(at("uEnv"), 4)
-            glUniform2f(at("uRepeat"), round.toFloat(), up.toFloat())
-            // Relief shrinks together with the picture.
-            glUniform1f(at("uLift"), (liftPerWidth / across).toFloat() * depth)
             glUniform3f(at("uEye"), x, y, distance)
             glUniform1f(at("uDepth"), depth)
             glUniform1f(at("uShine"), shine)
-            val middle = Models.center(shape, shapeAspect)
-            glUniform2f(at("uCenter"), middle.first.toFloat(), middle.second.toFloat())
-            // The mesh follows a blurrier copy of the heights the more of them lie across it.
-            glUniform1f(at("uBlur"), max(0f, (if (shape == PLANE) 0.5f else 2f) + log2(copies.toFloat())))
             glUniform1i(at("uLook"), look)
             val tint = tune
             val rows = tint.matrix()
@@ -851,7 +928,25 @@ class ModelActivity : Activity() {
             glUniform1i(at("uHeight"), 2)
             glUniform1i(at("uRough"), 3)
             glBindVertexArray(array)
-            glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, 0)
+            // Each part has its own place on the texture, so they are drawn one by one.
+            val places = layouts.getOrNull(shape)
+            var from = 0
+            for ((i, part) in Models.parts(shape, shapeAspect).withIndex()) {
+                val to = ends.getOrNull(i) ?: break
+                val place = places?.getOrNull(i) ?: Place()
+                val m = UvMap.matrix(shape, part, place, size, span, shapeAspect, tiled)
+                glUniformMatrix3fv(at("uPlace"), 1, false, floatArrayOf(m[0].toFloat(), m[3].toFloat(), 0f,
+                    m[1].toFloat(), m[4].toFloat(), 0f, m[2].toFloat(), m[5].toFloat(), 1f), 0)
+                val c = cos(place.turn * PI / 180).toFloat()
+                val s = sin(place.turn * PI / 180).toFloat()
+                glUniformMatrix2fv(at("uLean"), 1, false, floatArrayOf(c, -s, s, c), 0)
+                // Relief shrinks together with the picture.
+                glUniform1f(at("uLift"), (liftPerWidth / across / place.size).toFloat() * depth)
+                // The mesh follows a blurrier copy of the heights the more of them lie across it.
+                glUniform1f(at("uBlur"), max(0f, (if (shape == PLANE) 0.5f else 2f) + log2((copies * place.size).toFloat())))
+                glDrawElements(GL_TRIANGLES, to - from, GL_UNSIGNED_INT, from * 4)
+                from = to
+            }
         }
     }
 }

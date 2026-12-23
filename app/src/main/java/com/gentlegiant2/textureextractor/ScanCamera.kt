@@ -49,7 +49,7 @@ class ScanCamera(
     context: Context,
     private val texture: SurfaceTexture,
     private val dir: File,
-    private val setup: ScanSetup,
+    initial: ScanSetup,
     /** Shots from earlier in this scan, if the app was left and reopened. */
     earlier: List<Pair<Double, Double>>,
     private val listener: Listener,
@@ -99,7 +99,9 @@ class ScanCamera(
         var spin = 0f
     }
 
-    private val mode = setup.mode
+    /** Changes once, when the height of a normal scan is set. */
+    @Volatile var setup = initial
+    private val mode = initial.mode
     private val manager = context.getSystemService(CameraManager::class.java)
     private val sensors = context.getSystemService(SensorManager::class.java)
     private val id = if (mode == ScanMode.CLOSE) findCloseLens() else "0"

@@ -36,12 +36,14 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTextureListener {
-    companion object {
-        const val MODE = "mode"
-        const val HEIGHT = "height"
-    }
+    companion object { const val MODE = "mode" }
 
     private lateinit var setup: ScanSetup
+    /** A normal scan takes no shots by itself until its height is set. */
+    private var heightSet = false
+    /** How far the surface is right now, going by the focus. */
+    private var reading: Double? = null
+    private lateinit var heightButton: Button
     private lateinit var preview: TextureView
     private lateinit var status: TextView
     private lateinit var count: TextView
@@ -67,11 +69,12 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val mode = ScanMode.valueOf(intent.getStringExtra(MODE) ?: ScanMode.NORMAL.name)
-        setup = ScanSetup(mode, intent.getDoubleExtra(HEIGHT, mode.distance))
+        setup = ScanSetup(mode)
+        heightSet = mode != ScanMode.NORMAL
         dir = ScanStore.newDir(this)
         preview = TextureView(this).apply {
             surfaceTextureListener = this@ScanActivity
-            setOnClickListener { if (!sweeping) camera?.shootNow() }
+            setOnClickListener { takeShot() }
         }
         status = label("Starting camera", 15f, medium = true).apply {
             gravity = Gravity.CENTER
@@ -80,13 +83,16 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         }
         autoButton = pill("Auto", Ui.ACCENT, Ui.ON_ACCENT, 44, 22, 13f) {
             auto = !auto
-            camera?.auto = auto
+            camera?.auto = auto && heightSet
             showAuto()
         }
         map = MapView(this, setup).apply {
             background = rounded(Ui.GLASS, dp(16))
             roundCorners(dp(16))
         }
+        heightButton = pill("Set height", Ui.ACCENT, Ui.ON_ACCENT, 52, 26, 16f) { useHeight() }
+        heightButton.visibility = if (heightSet) View.GONE else View.VISIBLE
+        map.visibility = if (heightSet) View.VISIBLE else View.INVISIBLE
         detail = ImageView(this).apply {
             roundCorners(dp(16))
             foreground = rounded(0, dp(16), Color.WHITE, dp(2))
@@ -115,6 +121,8 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
                 .apply { setMargins(dp(12), 0, 0, dp(12)) })
             addView(detail, FrameLayout.LayoutParams(dp(100), dp(100), Gravity.BOTTOM or Gravity.END)
                 .apply { setMargins(0, 0, dp(12), dp(12)) })
+            addView(heightButton, FrameLayout.LayoutParams(WRAP_CONTENT, dp(52), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                .apply { bottomMargin = dp(20) })
         }
 
         count = label("", 16f, medium = true)
@@ -130,7 +138,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             isClickable = true
             isFocusable = true
             contentDescription = "Take a shot now"
-            setOnClickListener { if (!sweeping) camera?.shootNow() }
+            setOnClickListener { takeShot() }
         }
         sweepTool = Tool(this, R.drawable.ic_sweep, "Shine sweep") { setSweep(!sweeping) }
         val finishTool = Tool(this, R.drawable.ic_check, "Finish") { finish() }.apply { tint(Ui.ACCENT) }
@@ -168,6 +176,40 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         }
     }
 
+    /** Takes the distance to the surface right now as the height of this scan. */
+    private fun useHeight() {
+        val now = reading
+        if (now == null) {
+            onProblem("Can't read the distance yet. Hold still a moment")
+            return
+        }
+        if (now < ScanSetup.LOWEST - 0.5 || now > ScanSetup.HIGHEST + 0.5) {
+            onProblem("Hold it between ${ScanSetup.LOWEST} and ${ScanSetup.HIGHEST} cm, then set the height")
+            return
+        }
+        settle(now)
+    }
+
+    private fun settle(cm: Double) {
+        setup = ScanSetup(setup.mode, cm)
+        heightSet = true
+        camera?.let {
+            it.setup = setup
+            it.auto = auto
+        }
+        map.setup = setup
+        map.visibility = View.VISIBLE
+        heightButton.visibility = View.GONE
+        showProgress()
+    }
+
+    private fun takeShot() {
+        if (sweeping) return
+        // A shot taken by hand settles the height too.
+        if (!heightSet) settle(reading ?: setup.distance)
+        camera?.shootNow()
+    }
+
     private fun showAuto() {
         val ink = if (auto) Ui.ON_ACCENT else Ui.TEXT
         autoButton.text = if (auto) "Auto" else "Auto off"
@@ -196,7 +238,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         try {
             camera = ScanCamera(applicationContext, texture, dir, setup, shots, this).also {
-                it.auto = auto
+                it.auto = auto && heightSet
                 it.open()
             }
         } catch (e: Exception) {
@@ -226,12 +268,14 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     override fun onSweepEnd() = runOnUiThread { if (sweeping) setSweep(false) }
 
     override fun onStatus(message: String, distanceCm: Double?, x: Double, y: Double) = runOnUiThread {
+        reading = distanceCm
         if (SystemClock.elapsedRealtime() < problemUntil) return@runOnUiThread
         val distance = distanceCm?.let {
-            val advice = if (it < setup.nearest) ", back up a bit" else if (it > setup.farthest) ", closer for more detail" else ""
+            val advice = if (!heightSet) "" else if (it < setup.nearest) ", back up a bit" else if (it > setup.farthest) ", closer for more detail" else ""
             (if (setup.mode == ScanMode.CLOSE) "\nabout %.1f cm".format(it) else "\nabout ${it.toInt()} cm") + advice
         } ?: ""
-        status.text = message + distance + when {
+        val say = if (!heightSet && (message == "Ready" || message == "Hold still")) "Hold at your scan height" else message
+        status.text = say + distance + when {
             sweeping || shots.isEmpty() -> ""
             nearest(x, y) > setup.reach -> "\nToo far from your last area. Move back a little"
             nearest(x, y) > setup.spacing -> "\nA big step. Smaller ones give more detail"
@@ -288,8 +332,9 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         count.text = "${shots.size} ${if (shots.size == 1) "shot" else "shots"}"
         beside.text = "about ${Coverage.RECOMMENDED} recommended"
         progress.progress = min(100, shots.size * 100 / Coverage.RECOMMENDED)
-        hint.text = c.hint
-        caption.text = "${setup.mode.title}, ${setup.distance.toInt()} cm away · normals ${c.normals} · resolution ${c.resolution}" +
+        hint.text = if (heightSet) c.hint else "Hold the phone as high as you want to scan from, then tap Set height"
+        val away = if (heightSet) "${setup.distance.toInt()} cm away" else "height not set"
+        caption.text = "${setup.mode.title}, $away · normals ${c.normals} · resolution ${c.resolution}" +
             if (sweepFrames > 0) "\nSweep saved: $sweepFrames frames, ${map.painted()}% of the area" else ""
     }
 
@@ -297,7 +342,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
      * Map of the scanned area. Each shot adds the patch it covered, and the view zooms out to fit everything.
      * The outlined box and ring show where the phone is now.
      */
-    class MapView(context: Context, private val setup: ScanSetup) : View(context) {
+    class MapView(context: Context, var setup: ScanSetup) : View(context) {
         private var shots: List<Pair<Double, Double>> = emptyList()
         private var nowX = 0.0
         private var nowY = 0.0
@@ -315,7 +360,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         }
 
         // Small swept squares, sized to the height, and the part of them inside the area worth sweeping.
-        private val square = setup.brush / 3.4
+        private val square get() = setup.brush / 3.4
         private val swept = HashSet<Pair<Int, Int>>()
         private val wanted = HashSet<Pair<Int, Int>>()
         private val blue = Paint().apply { color = 0x9040a0ff.toInt() }

@@ -3,8 +3,10 @@ package com.gentlegiant2.textureextractor
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.InsetDrawable
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.VelocityTracker
@@ -13,12 +15,11 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import kotlin.math.abs
 
 /**
- * A panel at the bottom of the screen with a little tab on top. Swipe it down to tuck it away until only the tab shows,
+ * A panel at the bottom of the screen with a handle on top. Swipe it down to tuck it away until only a little tab shows,
  * and pull the tab up (or tap it) to bring it back. `moved` is told how much of the screen the panel covers.
  */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
@@ -26,7 +27,7 @@ class PullSheet(context: Context, private val body: View, private val moved: (In
     var tucked = false
         private set
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
-    private val tab = FrameLayout(context)
+    private val tab = Tab(context)
     private var downX = 0f
     private var downY = 0f
     private var from = 0f
@@ -37,21 +38,11 @@ class PullSheet(context: Context, private val body: View, private val moved: (In
     init {
         orientation = VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
-        val shape = GradientDrawable().apply {
-            setColor(Ui.SURFACE)
-            val r = dp(14).toFloat()
-            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-            setStroke(dp(1), Ui.RAISED)
-        }
-        // The bottom line is pushed out of sight, so the tab runs into the panel.
-        tab.background = InsetDrawable(shape, 0, 0, 0, -dp(2))
-        tab.addView(View(context).apply { background = rounded(Ui.DIM, dp(2)) },
-            FrameLayout.LayoutParams(dp(36), dp(4), Gravity.CENTER))
         tab.isClickable = true
         tab.isFocusable = true
         tab.contentDescription = "Hide menu"
         tab.setOnClickListener { tuck(!tucked) }
-        addView(tab, LayoutParams(dp(96), dp(32)))
+        addView(tab, LayoutParams(MATCH_PARENT, dp(28)))
         addView(body, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = -dp(1) })
         // The tab is drawn last, over the panel's top line.
         setChildrenDrawingOrderEnabled(true)
@@ -62,17 +53,20 @@ class PullSheet(context: Context, private val body: View, private val moved: (In
     /** Makes sliders wait to see which way a finger goes before they follow it. */
     override fun shouldDelayChildPressedState() = true
 
+    private fun bar() = rootWindowInsets?.getInsets(WindowInsets.Type.systemBars())?.bottom ?: 0
+
     /** How far down the panel goes when tucked away: the tab stays just above the navigation bar. */
-    private fun reach(): Float {
-        val bar = rootWindowInsets?.getInsets(WindowInsets.Type.systemBars())?.bottom ?: 0
-        return (height - tab.height - bar).coerceAtLeast(0).toFloat()
-    }
+    private fun reach() = (height - tab.height - bar()).coerceAtLeast(0).toFloat()
 
     private fun place(y: Float) {
         translationY = y
         val most = reach()
         val open = if (most > 0) (1 - y / most).coerceIn(0f, 1f) else 1f
-        body.alpha = open
+        // The handle stays wide for most of the way and narrows to a tab as the panel disappears.
+        tab.wide = (open * 4).coerceAtMost(1f)
+        // Cut off where it would otherwise end up showing behind the navigation bar.
+        body.clipBounds = if (y <= 0f) null
+        else Rect(0, 0, body.width, (height - body.top - y - bar() * (1 - open)).toInt().coerceAtLeast(0))
         body.visibility = if (open > 0.001f) View.VISIBLE else View.INVISIBLE
         moved((body.height * open).toInt())
     }
@@ -141,7 +135,7 @@ class PullSheet(context: Context, private val body: View, private val moved: (In
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 // The room beside the tab belongs to the picture behind.
-                val beside = e.y < body.top && (e.x < tab.left || e.x > tab.right)
+                val beside = e.y < body.top && abs(e.x - width / 2f) > tab.half()
                 if (beside || (tucked && e.y >= body.top)) return false
                 press(e)
             }
@@ -164,5 +158,44 @@ class PullSheet(context: Context, private val body: View, private val moved: (In
             }
         }
         return true
+    }
+
+    /** The top edge of the panel. Only what it draws can be touched. */
+    private class Tab(context: Context) : View(context) {
+        /** 1 is as wide as the panel, 0 a small tab. */
+        var wide = 1f
+            set(value) {
+                if (field != value) invalidate()
+                field = value
+            }
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val box = RectF()
+
+        fun half() = (dp(96) + (width - dp(96)) * wide) / 2
+
+        override fun onDraw(canvas: Canvas) {
+            val middle = width / 2f
+            val line = dp(1).toFloat()
+            val corner = dp(14) + dp(10) * wide
+            // Reaching below the view cuts the bottom corners off, so it runs into the panel.
+            box.set(middle - half() + line / 2, line / 2, middle + half() - line / 2, height + corner * 2)
+            paint.style = Paint.Style.FILL
+            paint.color = Ui.SURFACE
+            canvas.drawRoundRect(box, corner, corner, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = line
+            paint.color = Ui.RAISED
+            canvas.drawRoundRect(box, corner, corner, paint)
+            paint.style = Paint.Style.FILL
+            paint.color = Ui.DIM
+            box.set(middle - dp(18), height / 2f - dp(2), middle + dp(18), height / 2f + dp(2))
+            canvas.drawRoundRect(box, dp(2).toFloat(), dp(2).toFloat(), paint)
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            if (e.actionMasked == MotionEvent.ACTION_DOWN && abs(e.x - width / 2f) > half()) return false
+            return super.onTouchEvent(e)
+        }
     }
 }

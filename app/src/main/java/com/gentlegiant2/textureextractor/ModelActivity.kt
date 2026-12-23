@@ -234,13 +234,8 @@ class ModelActivity : Activity() {
 
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Ui.SURFACE)
-                val r = dp(24).toFloat()
-                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-                setStroke(dp(1), Ui.RAISED)
-            }
-            setPadding(dp(20), dp(6), dp(20), dp(12))
+            setBackgroundColor(Ui.SURFACE)
+            setPadding(dp(20), 0, dp(20), dp(12))
             addView(tabs)
             addView(View(context).apply { setBackgroundColor(Ui.RAISED) }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1)))
             addView(panes, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })

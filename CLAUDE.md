@@ -9,8 +9,9 @@ textures with normal and height maps. Target phone: Galaxy S26 Ultra.
   parallax gives large shapes and changing shading gives fine normals.
 - Main lens (camera 0) at about 15 cm: 12.5 MP RAW, focal length about 2829 px, only 3-4 mm depth of field.
   Samsung gives apps no full resolution RAW. RAW runs at about 17 ms per frame.
-- The two modes are shown as Normal and Macro. In Normal the user picks the height (12-40 cm, 15 by default) from the
-  library screen. `ScanSetup` scales spacing, coverage map and advice with it, and `scan.json` keeps it as `height_cm`.
+- The two modes are shown as Normal and Macro. In Normal no automatic shot is taken until the user holds the phone where
+  they want it and taps Set height (12-40 cm, read from focus). `ScanSetup` scales spacing, coverage map and advice with it,
+  and `scan.json` keeps it as `height_cm`.
 - Macro (`ScanMode.CLOSE`) uses the ultrawide (camera 2) at about 5 cm: about 1.7x finer detail, a third of the area.
   Experimental, because the phone may shade part of the picture that close. A scan never mixes modes.
 - Move, pause, move. Refocus at every position (hand drift exceeds the depth of field). Exposure is locked at the
@@ -120,7 +121,8 @@ blurred behind the shape.
 Repeat is a slider from 1x to 8x and only a shader uniform; round shapes use a whole number around (`Models.around`).
 Surroundings can be turned and the background blurred (`uSoft` in `sky.frag`). The HDRIs are small, so even 0% is soft.
 
-The menu is a `PullSheet` lying over the full screen 3D view: swipe it down to leave only its tab. `Renderer.raise` moves the
+The menu is a `PullSheet` lying over the full screen 3D view: swipe it down to leave only its tab. Its handle is as wide
+as the menu while up, and nothing fades. `Renderer.raise` moves the
 shape up to stay clear of it. Seamless On/Off under Material is the same stored setting as the result screen's button.
 
 ## Look (Ui.kt)

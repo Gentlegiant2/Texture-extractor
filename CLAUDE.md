@@ -20,7 +20,8 @@ textures with normal and height maps. Target phone: Galaxy S26 Ultra.
 ## Roadmap
 Camera check (done) -> guided capture (done) -> merge of the whole area (done) -> normals, height, smart crop, 3D viewer (done) -> roughness, close-up mode, lens correction (0.7) -> shine sweep capture and test data export (0.8) ->
 roughness and relief from the sweep, room light and glare removed, flat stays flat, sharper color (0.9) -> purple glare fix,
-video-style sweep, photographed surroundings in 3D, seamless tiling (next release)
+video-style sweep, photographed surroundings in 3D, seamless tiling (0.10) -> new look and Layers icon, manual crop,
+repeat slider, rotate and blur the surroundings (0.11, screens compiled but never run before release)
 
 ## To do
 - Tracker: use the gyro to correct for tilt and twist, and log match score and gyro readings during scans to see why
@@ -97,8 +98,13 @@ merges almost identically (fine relief 0.998), so real scans can be tested on a 
 
 ## Smart crop (findTexture in merge.cpp)
 Finds clear borders on a 32 px grid (color, brightness, grain, height), takes the largest region as the texture, joins
-similar regions (bricks), and returns the largest rectangle without anything else. It is a stored rectangle, so the
-option switches instantly and applies to viewing, 3D and saving.
+similar regions (bricks), and returns the largest rectangle without anything else. It is a stored rectangle, so it
+applies to viewing, 3D, tiling and saving.
+
+## Manual crop (CropActivity.kt, CropBox.kt)
+A box picked by hand replaces the smart crop one. It is stored in `crop.json` as fractions, so it survives a new merge;
+choosing "Auto crop" deletes the file. Always take the area from `ScanResult.area()`. `setArea` also drops `card.jpg`, the
+library's cached square picture. `CropBox` is plain Kotlin and testable off the phone.
 
 ## 3D viewer
 `Models.kt` builds the shapes and `assets/model.*` are the shaders, both testable off the phone (WebGL2 runs the shaders).
@@ -107,6 +113,14 @@ two fingers pinch and move the view.
 Surroundings are CC0 HDRIs from Poly Haven, converted by `tools/make_env.cpp` into `assets/env/*.env` (reflections
 prefiltered by roughness, matte light as spherical harmonics, the brightest spot as the key light). `assets/sky.*` draws them
 blurred behind the shape.
+
+Repeat is a slider from 1x to 8x and only a shader uniform; round shapes use a whole number around (`Models.around`).
+Surroundings can be turned and the background blurred (`uSoft` in `sky.frag`). The HDRIs are small, so even 0% is soft.
+
+## Look (Ui.kt)
+Screens are built in code from the colors and controls in `Ui.kt` (`pill`, `Segmented`, `Slider`, `Tool`, `Sheet`). Rarely
+used actions go in the ⋯ menus. Inside `apply` blocks on a view, a field named like a view property (`rotation`, `shape`,
+`alpha`) silently means the view's own.
 
 ## Seamless tiling (app/src/main/cpp/tile.h, Seamless.kt)
 Plain C++, testable off the phone. `planTile` works on a 512 px copy of the color picture: it evens out broad light and dark,
@@ -119,6 +133,7 @@ again after a new merge, a crop change or another normal strength. A single stan
 `<external files>/scans/<yyyyMMdd-HHmmss>/`: `scan.json` (lens data), `shots.jsonl` (one line per position),
 `pNNN_litN.dng`, `pNNN_dark.dng`, `thumb.jpg`,
 `merged.jpg`, `single.jpg` (one frame per spot, same size), `normal.png`, `roughness.png`, `height.r16` (16 bit) and `merge.json`,
+`crop.json` if cropped by hand, `card.jpg`,
 `sweep.bin`, `sweep.jsonl`, `sweep.json` if swept. Tracked x/y are rough cm, right and up as seen on screen.
 
 ## How testing works

@@ -1,3 +1,4 @@
+#include "color.h"
 #include "merge.h"
 #include "shrink.h"
 #include "tile.h"
@@ -209,6 +210,20 @@ struct Pixels {
     }
     ~Pixels() { if (data) AndroidBitmap_unlockPixels(env, bitmap); }
 };
+
+// The color settings picked by hand, see color.h.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_gentlegiant2_textureextractor_NativeShrink_adjust(JNIEnv* env, jobject, jobject bitmap, jfloatArray matrix, jfloat sharpen,
+                                                           jint radius, jboolean wrap) {
+    const Pixels p(env, bitmap);
+    if (!p.data || env->GetArrayLength(matrix) < 12) return JNI_FALSE;
+    float m[12];
+    env->GetFloatArrayRegion(matrix, 0, 12, m);
+    try {
+        adjustColors((uint8_t*)p.data, (int)p.info.width, (int)p.info.height, p.info.stride, m, sharpen, radius, wrap);
+    } catch (const std::exception&) { return JNI_FALSE; }
+    return JNI_TRUE;
+}
 
 // small is a copy of the color picture, around 500 pixels on its long side. Returns 0 if no tile can be made.
 extern "C" JNIEXPORT jlong JNICALL

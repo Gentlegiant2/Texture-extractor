@@ -116,6 +116,8 @@ class ModelActivity : Activity() {
     private var building = 0
     private var moveLight = false
     private var scene = 0
+    private lateinit var dir: File
+    private var colors = ColorLook()
     /** Set while a slider is moved by the program, which must not count as a choice. */
     private var syncing = false
     private val chips = ArrayList<Pair<ImageView, TextView>>()
@@ -128,6 +130,9 @@ class ModelActivity : Activity() {
         renderer.soft = prefs.getInt(SOFT, 35) / 100f
         shape = savedInstanceState?.getInt("shape") ?: 1
         seamless = savedInstanceState?.getBoolean("seamless") ?: intent.getBooleanExtra(TILED, false)
+        dir = File(intent.getStringExtra(ResultActivity.DIR)!!)
+        colors = ColorLook.of(dir)
+        renderer.tune = colors
 
         surface = object : GLSurfaceView(this) {
             private var x = 0f
@@ -198,11 +203,10 @@ class ModelActivity : Activity() {
         }
         val material = materialPane()
         val lighting = lightingPane()
+        val pages = listOf(material, lighting, colorPane())
         val panes = FrameLayout(this).apply {
-            addView(material)
-            // Hidden but still measured, so that switching does not resize the 3D view.
-            addView(lighting)
-            lighting.visibility = View.INVISIBLE
+            // Hidden ones are still measured, so that switching does not resize the 3D view.
+            for (page in pages) addView(page)
         }
         val tabs = LinearLayout(this)
         val tabViews = ArrayList<Pair<TextView, View>>()
@@ -212,10 +216,9 @@ class ModelActivity : Activity() {
                 t.first.isSelected = i == tab
                 t.second.visibility = if (i == tab) View.VISIBLE else View.INVISIBLE
             }
-            material.visibility = if (tab == 0) View.VISIBLE else View.INVISIBLE
-            lighting.visibility = if (tab == 1) View.VISIBLE else View.INVISIBLE
+            for ((i, page) in pages.withIndex()) page.visibility = if (i == tab) View.VISIBLE else View.INVISIBLE
         }
-        for ((i, name) in listOf("Material", "Lighting").withIndex()) {
+        for ((i, name) in listOf("Material", "Lighting", "Color").withIndex()) {
             val text = label(name, 14f, medium = true).apply { gravity = Gravity.CENTER }
             val line = View(this).apply { background = rounded(Ui.ACCENT, dp(1)) }
             tabViews += text to line
@@ -230,7 +233,7 @@ class ModelActivity : Activity() {
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(24) })
         }
         choose(savedInstanceState?.getInt("tab") ?: 0)
-        currentTab = { if (tabViews[1].first.isSelected) 1 else 0 }
+        currentTab = { max(0, tabViews.indexOfFirst { it.first.isSelected }) }
 
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -306,6 +309,28 @@ class ModelActivity : Activity() {
         seamless = on
         Seamless.set(this, on)
         load()
+    }
+
+    private fun colorPane() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        val sliders = ArrayList<Pair<Slider, Int>>()    // Each with the place on it that changes nothing.
+        fun setting(name: String, least: Int, now: Int, set: (Int) -> ColorLook) {
+            fun amount(v: Int) = if (v + least > 0) "+${v + least}" else "${v + least}"
+            val slider = Slider(context, name, 100 - least, now - least, ::amount) {
+                colors = set(it + least)
+                renderer.tune = colors
+                surface.requestRender()
+            }.oneLine()
+            sliders += slider to -least
+            addView(slider)
+        }
+        setting("Brightness", -100, colors.brightness) { colors.copy(brightness = it) }
+        setting("Contrast", -100, colors.contrast) { colors.copy(contrast = it) }
+        setting("Saturation", -100, colors.saturation) { colors.copy(saturation = it) }
+        setting("Warmth", -100, colors.warmth) { colors.copy(warmth = it) }
+        setting("Sharpness", 0, colors.sharpness) { colors.copy(sharpness = it) }
+        addView(pill("Reset", Ui.RAISED, Ui.TEXT, 36, 18, 13f) { for ((slider, rest) in sliders) slider.progress = rest },
+            LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)).apply { topMargin = dp(10); gravity = Gravity.END })
     }
 
     private fun lightingPane() = LinearLayout(this).apply {
@@ -493,12 +518,17 @@ class ModelActivity : Activity() {
     }
 
     override fun onResume() { super.onResume(); surface.onResume() }
-    override fun onPause() { surface.onPause(); super.onPause() }
+    override fun onPause() {
+        colors.save(dir)    // The result screen reads them when it comes back.
+        surface.onPause()
+        super.onPause()
+    }
 
     /** Everything here except the plain settings runs on the drawing thread. */
     private class Renderer(private val vertex: String, private val fragment: String, private val skyVertex: String,
                            private val skyFragment: String, private val report: (String) -> Unit) : GLSurfaceView.Renderer {
         @Volatile var look = 0
+        @Volatile var tune = ColorLook()
         @Volatile var depth = 1f
         @Volatile var shine = 0f
         @Volatile var distance = 4.2f
@@ -766,6 +796,12 @@ class ModelActivity : Activity() {
             // The mesh follows a blurrier copy of the heights the more often they repeat across it.
             glUniform1f(at("uBlur"), (if (shape == PLANE) 0.5f else 2f) + log2(max(1f, repeat)))
             glUniform1i(at("uLook"), look)
+            val tint = tune
+            val rows = tint.matrix()
+            // OpenGL takes a matrix column by column.
+            glUniformMatrix3fv(at("uTune"), 1, false, FloatArray(9) { rows[it % 3 * 4 + it / 3] }, 0)
+            glUniform3f(at("uTuneAdd"), rows[3], rows[7], rows[11])
+            glUniform1f(at("uSharp"), tint.sharpen)
             glUniform1i(at("uTiled"), if (tiled) 1 else 0)
             glUniform1i(at("uColor"), 0)
             glUniform1i(at("uNormal"), 1)

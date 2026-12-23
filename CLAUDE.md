@@ -25,7 +25,7 @@ Camera check (done) -> guided capture (done) -> merge of the whole area (done) -
 roughness and relief from the sweep, room light and glare removed, flat stays flat, sharper color (0.9) -> purple glare fix,
 video-style sweep, photographed surroundings in 3D, seamless tiling (0.10) -> new look and Layers icon, manual crop,
 repeat slider, rotate and blur the surroundings (0.11, works on the phone) -> 3D menu that swipes away,
-seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro names (0.13)
+seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro names (0.14) -> color settings in the 3D view (0.15)
 
 ## To do
 - Tracker: use the gyro to correct for tilt and twist, and log match score and gyro readings during scans to see why
@@ -124,6 +124,11 @@ Surroundings can be turned and the background blurred (`uSoft` in `sky.frag`). T
 The menu is a `PullSheet` lying over the full screen 3D view: swipe it down to leave only its tab. Its handle is as wide
 as the menu while up, and nothing fades. `Renderer.raise` moves the
 shape up to stay clear of it. Seamless On/Off under Material is the same stored setting as the result screen's button.
+
+## Color settings (ColorLook.kt, color.h)
+Brightness, contrast, saturation, warmth and sharpness, set under Color in the 3D menu and kept per scan in `color.json`.
+The scan's files never change. The same matrix runs in `model.frag`, on the result screen (a color filter, without the
+sharpening) and natively when the color picture is saved. Normals, roughness and height are saved as they are.
 
 ## Look (Ui.kt)
 Screens are built in code from the colors and controls in `Ui.kt` (`pill`, `Segmented`, `Slider`, `Tool`, `Sheet`). Rarely

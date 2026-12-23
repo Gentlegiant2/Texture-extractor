@@ -13,6 +13,7 @@ object NativeShrink {
     external fun size(path: String): IntArray?
     external fun photo(path: String, bitmap: Bitmap): Boolean
     external fun normals(height: ByteBuffer, slope: Float, bitmap: Bitmap): Boolean
+    external fun adjust(bitmap: Bitmap, matrix: FloatArray, sharpen: Float, radius: Int, wrap: Boolean): Boolean
 }
 
 /**

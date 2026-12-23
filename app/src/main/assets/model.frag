@@ -18,6 +18,9 @@ uniform highp sampler2D uEnv;
 uniform mat3 uEnvTurn;     // From the world's directions to the picture's
 uniform vec3 uSH[9];       // Matte light from all around
 uniform bool uTiled;       // The maps repeat as they are
+uniform mat3 uTune;        // The color settings picked by hand (ColorLook.kt): uTune * color + uTuneAdd
+uniform vec3 uTuneAdd;
+uniform float uSharp;
 out vec4 oColor;
 
 const float PI = 3.14159265;
@@ -54,6 +57,19 @@ float mirrored(float nv, float rough) {
     return 0.04 * ab.x + ab.y;
 }
 
+// The scan's color with the settings picked by hand.
+vec3 tuned(vec2 uv, vec2 dx, vec2 dy) {
+    vec3 c = textureGrad(uColor, uv, dx, dy).rgb;
+    if (uSharp > 0.0) {
+        // One texel apart, or one screen pixel when that is more, so it shows at any zoom.
+        vec2 apart = max(1.0 / vec2(textureSize(uColor, 0)), vec2(min(length(dx), length(dy))));
+        vec3 near = textureGrad(uColor, uv + vec2(apart.x, 0.0), dx, dy).rgb + textureGrad(uColor, uv - vec2(apart.x, 0.0), dx, dy).rgb
+            + textureGrad(uColor, uv + vec2(0.0, apart.y), dx, dy).rgb + textureGrad(uColor, uv - vec2(0.0, apart.y), dx, dy).rgb;
+        c = clamp(c + uSharp * dot(c - near / 4.0, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    }
+    return clamp(uTune * c + uTuneAdd, 0.0, 1.0);
+}
+
 void main() {
     bool bare = vUv.x < -5.0;    // The back and sides of the plane carry no scan.
     vec2 uv = uTiled ? vUv : fold(vUv);
@@ -71,7 +87,7 @@ void main() {
     vec3 n = normalize(T * map.x + B * map.y + N * max(map.z, 0.05));
 
     if (uLook == 2) { oColor = vec4(normalize(map) * 0.5 + 0.5, 1.0); return; }
-    vec3 albedo = uLook == 1 || bare ? vec3(0.3) : pow(textureGrad(uColor, uv, dx, dy).rgb, vec3(2.2));
+    vec3 albedo = uLook == 1 || bare ? vec3(0.3) : pow(tuned(uv, dx, dy), vec3(2.2));
 
     vec3 V = normalize(uEye - vPosition), L = normalize(uLight), H = normalize(V + L);
     float nl = max(dot(n, L), 0.0) * smoothstep(-0.05, 0.15, dot(N, L));

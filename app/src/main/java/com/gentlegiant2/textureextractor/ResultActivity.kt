@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
@@ -29,6 +30,7 @@ import java.io.File
 import java.io.OutputStream
 import kotlin.concurrent.thread
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /** Merges a scan if needed, then shows its color, normal, height and roughness maps. */
 class ResultActivity : Activity() {
@@ -124,6 +126,7 @@ class ResultActivity : Activity() {
 
         maps = Segmented(this, MAPS, bright = true, fill = Ui.SURFACE, height = 40) {
             map = it
+            showColors()
             if (shown?.tiled == true) viewer?.forget(repeated())
             viewer?.index = picture()
         }
@@ -166,6 +169,7 @@ class ResultActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        showColors()    // They may have been changed in the 3D view.
         // The crop screen may have picked another area, and the 3D view may have switched seamless.
         val before = shownArea ?: return
         if (waiting || working) return
@@ -194,6 +198,19 @@ class ResultActivity : Activity() {
         seamlessTool.tint(if (seamless) Ui.ACCENT else Ui.TEXT)
         seamlessTool.isSelected = seamless
         compare.text = if (seamless) "Hold to see it repeated" else "Hold to see unmerged"
+    }
+
+    /** The settings picked in the 3D view, for the color picture. The other maps are shown as they are. */
+    private fun showColors() {
+        val look = ColorLook.of(dir)
+        viewer?.colors = if (map != 0 || look.neutral) null else {
+            val m = look.matrix()
+            ColorMatrixColorFilter(floatArrayOf(
+                m[0], m[1], m[2], 0f, m[3] * 255,
+                m[4], m[5], m[6], 0f, m[7] * 255,
+                m[8], m[9], m[10], 0f, m[11] * 255,
+                0f, 0f, 0f, 1f, 0f))
+        }
     }
 
     /** Which controls can be used now. */
@@ -355,6 +372,8 @@ class ResultActivity : Activity() {
         viewer = CompareView(this, colors, loaders).also {
             it.bounds = area
             it.index = picture()
+            viewer = it
+            showColors()
             holder.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
         ready(true)
@@ -470,8 +489,10 @@ class ResultActivity : Activity() {
                 val name = "texture-${dir.name}" + if (r.tiled) "-seamless" else ""
                 val picture = r.area()
                 val whole = picture == r.full
+                val look = ColorLook.of(dir)
                 export("$name-color.jpg", "image/jpeg") { out ->
-                    if (whole) r.colorFile.inputStream().use { it.copyTo(out) }
+                    if (!look.neutral) adjusted(r.colorFile, picture.takeUnless { whole }, look, r.tiled, out)
+                    else if (whole) r.colorFile.inputStream().use { it.copyTo(out) }
                     else part(r.colorFile, picture, Bitmap.CompressFormat.JPEG, 97, out)
                 }
                 val area = r.onMap(picture)
@@ -503,6 +524,25 @@ class ResultActivity : Activity() {
         val d = BitmapRegionDecoder.newInstance(file.path)
         val b = try { d.decodeRegion(area, null) } finally { d.recycle() }
         try { check(b.compress(format, quality, out)) { "writing failed" } } finally { b.recycle() }
+    }
+
+    /** The color picture, or a part of it, with the settings picked in the 3D view. */
+    private fun adjusted(file: File, area: Rect?, look: ColorLook, tiled: Boolean, out: OutputStream) {
+        var b = if (area == null) BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inMutable = true })
+        else BitmapRegionDecoder.newInstance(file.path).let { d -> try { d.decodeRegion(area, null) } finally { d.recycle() } }
+        try {
+            if (!b.isMutable || b.config != Bitmap.Config.ARGB_8888) {
+                val copy = b.copy(Bitmap.Config.ARGB_8888, true)
+                b.recycle()
+                b = copy
+            }
+            // About one pixel of the picture the 3D view shows, which is at most 4096 wide.
+            val radius = max(1, (max(b.width, b.height) / 4096f).roundToInt())
+            check(NativeShrink.adjust(b, look.matrix(), look.sharpen, radius, tiled)) { "changing the colors failed" }
+            check(b.compress(Bitmap.CompressFormat.JPEG, 97, out)) { "writing failed" }
+        } finally {
+            b.recycle()
+        }
     }
 
     private fun export(name: String, type: String, write: (OutputStream) -> Unit) {

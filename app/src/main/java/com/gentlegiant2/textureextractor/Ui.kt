@@ -14,6 +14,7 @@ import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.ViewOutlineProvider
@@ -206,6 +207,7 @@ fun Context.progressLine() = ProgressBar(this, null, android.R.attr.progressBarS
 /** A name, its value, and a track to drag. */
 class Slider(context: Context, name: String, top: Int, start: Int, private val show: (Int) -> String, private val changed: (Int) -> Unit) :
     LinearLayout(context) {
+    private val title = context.label(name, 13f, Ui.DIM)
     private val value = context.label(show(start), 13f, medium = true)
     private val bar = SeekBar(context)
 
@@ -216,7 +218,7 @@ class Slider(context: Context, name: String, top: Int, start: Int, private val s
     init {
         orientation = VERTICAL
         addView(LinearLayout(context).apply {
-            addView(context.label(name, 13f, Ui.DIM), LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(title, LayoutParams(0, WRAP_CONTENT, 1f))
             addView(value)
         })
         bar.max = top
@@ -238,6 +240,20 @@ class Slider(context: Context, name: String, top: Int, start: Int, private val s
         })
         // The thumb needs room past the ends of the track, so the bar reaches a little wider than the text above it.
         addView(bar, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { leftMargin = -dp(9); rightMargin = -dp(9) })
+    }
+
+    /** Puts name, track and value side by side, for a long list of settings. */
+    fun oneLine(): Slider {
+        removeAllViews()
+        for (v in listOf(title, value)) (v.parent as ViewGroup).removeView(v)
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        value.gravity = Gravity.END
+        addView(title, LayoutParams(dp(78), WRAP_CONTENT))
+        bar.setPadding(dp(11), dp(10), dp(11), dp(10))
+        addView(bar, LayoutParams(0, WRAP_CONTENT, 1f))
+        addView(value, LayoutParams(dp(34), WRAP_CONTENT))
+        return this
     }
 
     fun active(on: Boolean) {

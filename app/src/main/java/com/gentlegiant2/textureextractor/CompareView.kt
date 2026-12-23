@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
+import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
@@ -40,6 +41,10 @@ class CompareView(context: Context, files: List<File>, private val loaders: List
     /** Which picture is showing: the files first, then the loaders. */
     var index = 0
         set(value) { if (field != value) { field = value; invalidate(); load() } }
+
+    /** Color settings to show the pictures with. */
+    var colors: ColorFilter? = null
+        set(value) { field = value; paint.colorFilter = value; invalidate() }
 
     /** Only this part is shown. */
     var bounds = Rect()

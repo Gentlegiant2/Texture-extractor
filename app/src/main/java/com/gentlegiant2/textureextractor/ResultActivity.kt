@@ -238,6 +238,7 @@ class ResultActivity : Activity() {
         if (r != null && viewer != null) {
             sheet.item(R.drawable.ic_info, "Details") { details(r) }
             if (!r.ai) sheet.item(R.drawable.ic_strength, "Normal strength", "${r.normalStrength}×") { strengthMenu(r) }
+            if (!saving && !working) sheet.item(R.drawable.ic_cube, "Export material") { materialMenu() }
         }
         if (!waiting && !working) {
             sheet.item(R.drawable.ic_method, "New method", if (MergeJob.newMethod(dir)) "On" else "Off") { switchMethod() }
@@ -612,6 +613,56 @@ class ResultActivity : Activity() {
                 saving = false
                 saveTool.name("Save")
                 saveTool.usable(viewer != null)
+            }
+        }
+    }
+
+    /** Choose a size, then the program the material is for. */
+    private fun materialMenu() {
+        val r = shown ?: return
+        val settings = getSharedPreferences("settings", MODE_PRIVATE)
+        val sizes = MaterialExport.SIZES
+        val choice = Segmented(this, sizes.map { it.first }, height = 44) { settings.edit().putInt("export_size", sizes[it].second).apply() }
+        choice.selected = sizes.indexOfFirst { it.second == settings.getInt("export_size", 0) }.coerceAtLeast(0)
+        val area = r.area()
+        val mm = r.onMap(area).let { it.width() * r.mmPerMapPixel to it.height() * r.mmPerMapPixel }
+        val sheet = Sheet(this).title("Export material", "%d × %d px, %.1f × %.1f cm".format(area.width(), area.height(), mm.first / 10, mm.second / 10))
+            .view(choice)
+        for (target in MaterialExport.Target.entries)
+            sheet.item(R.drawable.ic_cube, target.title, target.kind) { exportMaterial(r, target, sizes[choice.selected].second) }
+        sheet.show()
+    }
+
+    private fun exportMaterial(r: ScanResult, target: MaterialExport.Target, limit: Int) {
+        saving = true
+        saveTool.usable(false)
+        saveTool.name("Exporting")
+        Toast.makeText(this, "Exporting for ${target.title}", Toast.LENGTH_SHORT).show()
+        thread {
+            var saved: MaterialExport.Saved? = null
+            val problem = try { saved = MaterialExport.write(applicationContext, r, target, limit); null }
+            catch (e: Exception) { "Could not export: ${e.message ?: e}" }
+            catch (e: OutOfMemoryError) { "Not enough memory. Pick a smaller size or close other apps" }
+            runOnUiThread {
+                saving = false
+                saveTool.name("Save")
+                saveTool.usable(viewer != null)
+                if (isDestroyed || isFinishing) {
+                    Toast.makeText(applicationContext, problem ?: "Saved to Download/Texture Extractor", Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                val done = saved
+                if (done == null) {
+                    Sheet(this).title("Export failed").text(problem ?: "").show()
+                    return@runOnUiThread
+                }
+                val sheet = Sheet(this).title("Saved for ${target.title}").text("${done.name} is in Download/Texture Extractor. ${target.hint}")
+                sheet.view(pill("Share", Ui.ACCENT, Ui.ON_ACCENT) {
+                    sheet.dismiss()
+                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType(done.type)
+                        .putExtra(Intent.EXTRA_STREAM, done.uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share material"))
+                })
+                sheet.show()
             }
         }
     }

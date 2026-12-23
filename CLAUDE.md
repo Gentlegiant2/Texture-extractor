@@ -28,7 +28,8 @@ repeat slider, rotate and blur the surroundings (0.11, works on the phone) -> 3D
 seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro names (0.14) -> color settings in the 3D view (0.15) ->
 level guide, far scans in a lit room (0.16) -> New method and AI normals switches (0.17) ->
 shape from the shots' angles in a lit room, AI normals build on it, sturdier tracking ->
-roughness from look-alike spots, Grain detail switch, scans from up to 2 m
+roughness from look-alike spots, Grain detail switch, scans from up to 2 m ->
+Export material: Blender, Maya, Unity, glTF, MaterialX
 
 ## Level guide (Level.kt, LevelView.kt)
 A spirit level over the preview, from the game rotation vector. The way to hold the phone is taken at Set height (Macro:
@@ -230,6 +231,20 @@ picks the period where opposite sides match best (with a small vertical or sidew
 winding seam from left to right and from bottom to top. The same plan cuts color, normals, roughness and height at full size.
 The tile is cut on demand into `seamless_*` files next to the result; `seamless.json` says what it was cut from, so it is made
 again after a new merge, a crop change or another normal strength. A single standout mark still shows in every repeat.
+
+## Export material (MaterialFiles.kt, MaterialExport.kt)
+In the result screen's menu. Writes the shown texture (crop, color settings, seamless, AI and grain maps) to
+Download/Texture Extractor, at full size or with a long side of 8K, 4K or 2K. `MaterialFiles` is plain Kotlin and testable
+off the phone; `MaterialExport` cuts and sizes the pictures. Normals are OpenGL style, height is 16 bit with mid gray as
+the middle.
+- Blender (.blend): `assets/export/template.blend` with its four stand-in pictures, size, depth and names swapped. Made by
+  `tools/make_blend.py` with Blender 4.2; the stand-in values there and in `MaterialFiles` must match. The material uses the
+  normal map and bump displacement. Tested: opens and renders in Blender.
+- glTF (.glb): a plane at real size in meters. No height map. Tested: the Khronos validator and Blender's importer.
+- MaterialX (zip): standard_surface with displacement, in meters. Tested: MaterialX's own validator only.
+- Maya (zip): a project folder with a .ma (standardSurface, tangent space bump2d, displacement). Not tried in Maya.
+- Unity (.unitypackage): textures with import settings and a URP and a Built-in material; smoothness in alpha. Not tried
+  in Unity.
 
 ## Scan files
 `<external files>/scans/<yyyyMMdd-HHmmss>/`: `scan.json` (lens data), `shots.jsonl` (one line per position),

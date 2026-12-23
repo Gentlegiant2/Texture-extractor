@@ -2412,7 +2412,9 @@ struct Merger::Impl {
         if (tone.size() < 100) return group;
         std::sort(grain.begin(), grain.end());
         std::sort(tone.begin(), tone.end());
-        const float darker = grain[grain.size() / 4], lighter = grain[grain.size() * 3 / 4];
+        // The darkest and lightest quarter against their surroundings, but only as far as they really stand out, or the
+        // noise on a plain surface would be sorted into kinds.
+        const float darker = std::min(grain[grain.size() / 4], 1 / 1.08f), lighter = std::max(grain[grain.size() * 3 / 4], 1.08f);
         // Up to three brightnesses that really differ, such as a label or a strip of tape on a darker surface.
         float mid[TONES] = {tone[tone.size() / 20], tone[tone.size() / 2], tone[tone.size() * 19 / 20]};
         for (int it = 0; it < 12; it++) {
@@ -2431,6 +2433,7 @@ struct Merger::Impl {
             name[j] = name[j - 1];
             if (mid[j] - last > std::log(1.35f)) { name[j]++; last = mid[j]; }
         }
+        if (LOG) printf("grain quarters %.3f %.3f tones %.2f %.2f %.2f\n", grain[grain.size() / 4], grain[grain.size() * 3 / 4], std::exp(mid[0]), std::exp(mid[1]), std::exp(mid[2]));
         for (size_t i = 0; i < base.d.size(); i++) if (have.d[i] > 0 && around.d[i] > 0) {
             const float v = std::log(std::max(0.004f, near.d[i])), g = fine.d[i] / around.d[i];
             int k = 0;
@@ -2440,78 +2443,73 @@ struct Merger::Impl {
         return group;
     }
 
-    // The roughness that best explains a curve: a narrow reflection of that roughness, perhaps a broad one under it,
-    // and a level for what is not reflection. False if the curve says too little.
-    static bool fitCurve(const Curve& c, float& roughness) {
+    // The roughness that best explains a curve: a narrow reflection of that roughness, perhaps a broad one under it.
+    // The excess light was counted over each spot's own color, taken from views far from the mirror angle assuming
+    // roughness guess, so only the difference from what those views show carries meaning. How strong a reflection is
+    // tells rough surfaces apart better than its shape does, so a strength far from that of ordinary surfaces (1) has
+    // to earn its place by explaining the curve much better. False if the curve saw too little near the mirror angle.
+    static bool fitCurve(const Curve& c, float guess, float& roughness) {
         std::vector<double> x, y, w, n;
-        double near = 0;
+        double near = 0, far = 0;
         for (int b = 0; b < BINS; b++) if (c.w[b] > 20) {
             x.push_back(c.t[b] / c.w[b]); y.push_back(c.e[b] / c.w[b]); n.push_back(c.w[b]);
             if (x.back() < 0.07) near += c.w[b];
+            if (x.back() >= 0.22) far += c.w[b];
         }
-        if (near < 300 || x.size() < 12) return false;
+        if (near < 1000 || far <= 0 || x.size() < 12) return false;
+        const size_t N = x.size();
         std::vector<double> sorted = n;
         std::sort(sorted.begin(), sorted.end());
         double total = 0;
-        for (size_t i = 0; i < x.size(); i++) {
-            w.push_back(std::min(n[i], sorted[sorted.size() / 2]) / std::pow(0.02 + 0.1 * std::abs(y[i]), 2));
+        for (size_t i = 0; i < N; i++) {
+            w.push_back(std::min(n[i], sorted[N / 2]) / std::pow(0.02 + 0.1 * std::abs(y[i]), 2));
             total += w.back();
         }
         for (double& v : w) v /= total;
-        // Weighted misfit of the best mix of the given curves and a level, with no curve counted negatively.
-        auto misfit = [&](const std::vector<double>* first, const std::vector<double>* second) {
-            double best = 1e30;
-            for (int use = 0; use < 4; use++) {
-                if (((use & 1) && !first) || ((use & 2) && !second)) continue;
-                const std::vector<double>* col[3];
-                int m = 0;
-                if (use & 1) col[m++] = first;
-                if (use & 2) col[m++] = second;
-                std::vector<double> a((size_t)(m + 1) * (m + 1), 0), r(m + 1, 0);
-                for (size_t i = 0; i < x.size(); i++) for (int j = 0; j <= m; j++) {
-                    const double cj = j < m ? (*col[j])[i] : 1;
-                    for (int k = 0; k <= m; k++) a[(size_t)j * (m + 1) + k] += w[i] * cj * (k < m ? (*col[k])[i] : 1);
-                    r[j] += w[i] * cj * y[i];
-                }
-                if (!solve(a, r, m + 1)) continue;
-                bool ok = true;
-                for (int j = 0; j < m; j++) ok &= r[j] >= 0;
-                if (!ok) continue;
-                double sum = 0;
-                for (size_t i = 0; i < x.size(); i++) {
-                    double e = y[i] - r[m];
-                    for (int j = 0; j < m; j++) e -= r[j] * (*col[j])[i];
-                    sum += w[i] * e * e;
-                }
-                best = std::min(best, sum);
-            }
-            return best;
-        };
-        auto curve = [&](float r) {
+        // A curve of the given roughness, against its own average over the far views.
+        auto shape = [&](float r, double& level) {
             std::vector<double> v;
-            for (const double s : x) v.push_back(lobe(r, (float)(s * s)));
+            level = 0;
+            for (size_t i = 0; i < N; i++) {
+                v.push_back(lobe(r, (float)(x[i] * x[i])));
+                if (x[i] >= 0.22) level += n[i] * v[i];
+            }
+            level /= far;
+            for (double& q : v) q -= level;
             return v;
         };
-        constexpr int R = 60;
-        const std::vector<double> broad[3] = {curve(0.55f), curve(0.7f), curve(0.9f)};
+        auto dot = [&](const std::vector<double>& a, const std::vector<double>& b) {
+            double s = 0;
+            for (size_t i = 0; i < N; i++) s += w[i] * a[i] * b[i];
+            return s;
+        };
+        double level;
+        shape(guess, level);
+        for (double& v : y) v -= level;
+        constexpr int R = 70, S = 70;
         const float wide[3] = {0.55f, 0.7f, 0.9f};
-        double cost[R], low = 1e30;
+        std::vector<double> broad[3];
+        for (int b = 0; b < 3; b++) { double l; broad[b] = shape(wide[b], l); }
+        const double yy = dot(y, y);
+        double low = 1e30, strength = 1;
         for (int k = 0; k < R; k++) {
-            const float r = 0.12f * std::pow(0.85f / 0.12f, k / (R - 1.f));
-            const std::vector<double> narrow = curve(r);
-            cost[k] = misfit(&narrow, nullptr);
-            for (int b = 0; b < 3; b++) if (wide[b] > r + 0.15f) cost[k] = std::min(cost[k], misfit(&narrow, &broad[b]));
-            low = std::min(low, cost[k]);
+            const float r = 0.12f * std::pow(0.95f / 0.12f, k / (R - 1.f));
+            double l;
+            const std::vector<double> v = shape(r, l);
+            const double yv = dot(y, v), vv = dot(v, v);
+            for (int b = -1; b < 3; b++) {
+                if (b >= 0 && wide[b] <= r + 0.15f) continue;
+                const double yu = b < 0 ? 0 : dot(y, broad[b]), uu = b < 0 ? 1 : dot(broad[b], broad[b]), uv = b < 0 ? 0 : dot(v, broad[b]);
+                for (int i = 0; i < S; i++) {
+                    const double s = 0.05 * std::pow(40 / 0.05, i / (S - 1.0));
+                    const double left = b < 0 ? 0 : std::max(0.0, yu - s * uv);
+                    const double misfit = yy - 2 * s * yv + s * s * vv - left * left / uu;
+                    const double cost = misfit / 2e-4 + std::pow(std::log(s) / 0.7, 2);
+                    if (cost < low) { low = cost; roughness = r; strength = s; }
+                }
+            }
         }
-        double sum = 0, weight = 0;
-        for (int k = 0; k < R; k++) {
-            const double g = std::exp(-(cost[k] - low) / (0.05 * low + 1e-9));
-            sum += g * std::log(0.12 * std::pow(0.85 / 0.12, k / (R - 1.0))); weight += g;
-        }
-        const double flat = misfit(nullptr, nullptr);
-        if (LOG) printf("fit rough %.3f misfit %.5f flat %.5f near %.0f\n", std::exp(sum / weight), low, flat, near);
-        if (low > 0.7 * flat) return false;   // No reflection shows in it, so it says nothing.
-        roughness = (float)std::exp(sum / weight);
+        if (LOG) printf("fit rough %.3f strength %.2f cost %.2f near %.0f\n", roughness, strength, low, near);
         return true;
     }
 
@@ -2524,11 +2522,11 @@ struct Merger::Impl {
         std::vector<double> close, seen;
         std::array<Curve, GROUPS> curve;
         const bool drowned = flashTrust <= 0;     // The room light hides the glare, so the first estimate stands.
-        float usual = typical;
+        float usual = typical, lastGuess = typical;
         // A second round, when the first says the surface is not what was first guessed: the guess is used to tell how
         // much glare still reaches the views that give each spot's own color.
         for (int pass = 0; pass < 2; pass++) {
-        const float guess = usual;
+        const float guess = lastGuess = usual;
         part.assign(PARTS, {});
         close.assign(PARTS, 0);
         seen.assign(PARTS, 0);
@@ -2577,12 +2575,12 @@ struct Merger::Impl {
         for (auto& p : part) for (int g = 0; g < GROUPS; g++) curve[g].add(p[g]);
         Curve whole;
         for (const Curve& c : curve) whole.add(c);
-        if (drowned || !fitCurve(whole, usual) || std::abs(usual - guess) < 0.06f) break;
+        if (drowned || !fitCurve(whole, guess, usual) || std::abs(usual - guess) < 0.06f) break;
         }
         if (LOG) for (int g = 0; g < GROUPS; g++) for (int b = 0; b < BINS; b++) if (curve[g].w[b] > 0)
             printf("curve %d %d %.0f %.5f %.6f\n", g, b, curve[g].w[b], curve[g].t[b] / curve[g].w[b], curve[g].e[b] / curve[g].w[b]);
         float value[GROUPS];
-        for (int g = 0; g < GROUPS; g++) if (drowned || !fitCurve(curve[g], value[g])) value[g] = usual;
+        for (int g = 0; g < GROUPS; g++) if (drowned || !fitCurve(curve[g], lastGuess, value[g])) value[g] = usual;
         rough = Img(W, H, usual);
         for (size_t i = 0; i < group.size(); i++) if (group[i] != 255) rough.d[i] = value[group[i]];
         rough = box(box(rough, 2), 2);

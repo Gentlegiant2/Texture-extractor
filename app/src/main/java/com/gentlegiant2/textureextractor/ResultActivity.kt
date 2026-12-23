@@ -259,7 +259,7 @@ class ResultActivity : Activity() {
             else "Relief: about %.2f mm from lowest to highest".format(r.heightRangeMm),
         )
         if (!r.guessed) lines += if (r.roughnessMeasured < 0.005) "Shine: ${shine(r)}, one value for the whole surface"
-            else "Shine: %s. The flash's reflection passed over %.0f%% of the area, the rest goes by places that look alike".format(shine(r), r.roughnessMeasured * 100)
+            else "Shine: %s, worked out from places that look alike. The flash's reflection passed over %.0f%% of the area".format(shine(r), r.roughnessMeasured * 100)
         if (r.roomLight > 0.55) lines += "Room light was %.0f%% of the light, so ".format(r.roomLight * 100) +
             (when {
                 r.fromAngles >= 0.99 -> "shine is one value and the shape is measured from the angles of your shots. "

@@ -164,13 +164,17 @@ Simulated with room light and sweep, relief fine/mid/broad: matte 0.92/0.97/0.94
 
 ## Roughness from the sweep (alike, fitCurve, shine in merge.cpp)
 The glare spot is tiny (on a desk scan only 18% of the area ever got within 5 mm of it), so a value per place only drew the
-sweep path: a waffle of blobs. Now spots that look alike (color lightness and grain against their surroundings) are pooled,
-their excess light over their own color is collected against the angle from the mirror direction, and one GGX lobe (plus a
-broad one and a level) is fitted to that curve with no part counted negatively. A curve with too little near-mirror data, or
-no visible reflection, takes the value of all spots together. With `flashTrust` 0 the first estimate stands.
-A second round runs if the first guess (from `separate`) was off by 0.06 or more. The engine uses at most 130 sweep frames.
-Simulated: true 0.30 reads 0.32, 0.50 reads 0.45 (was 0.25 and 0.14 as a first guess). Real desk scan: an even 0.31.
-Two finishes of the same color cannot be told apart and average.
+sweep path: a waffle of blobs. Now spots that look alike are pooled (up to 3 lightness levels, and darker or lighter than
+their surroundings by 8% or more), and their excess light over their own color is collected against the angle from the
+mirror direction. One GGX lobe, perhaps with a broad one under it, is fitted to that curve. The excess is relative to what
+the far views showed (they gave the color), so the model is taken relative to the same views; there is no free level.
+The strength of the glare is what tells rough surfaces apart (the shape hardly differs), so a strength far from 1 must
+explain the curve much better (`fitCurve`). A real desk needed about 6, a real door and the simulations about 1.
+A group with too little near-mirror data takes the value of all spots together. With `flashTrust` 0 the first estimate
+stands. A second round runs if the first guess (from `separate`) was off by 0.06 or more. At most 130 sweep frames are used.
+Simulated: true 0.20 / 0.30 / 0.50 / 0.60 / 0.70 / 0.85 read 0.26 / 0.32 / 0.54 / 0.64 / 0.68 / 0.70, a matte tape strip
+0.59-0.68 (true 0.6) on glossy 0.30. Real desk: an even 0.30. Real dirty white door: paint 0.18, smudges about 0.4.
+Two finishes of the same color cannot be told apart and average. Color, height and normals do not depend on this step.
 
 ## Grain detail (Grain.kt, addGrain in shrink.h)
 A switch per scan on the result screen (a file `grain_on`). Writes `roughness_grain.png` beside the measured map: spots

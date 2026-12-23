@@ -42,21 +42,24 @@ object Seamless {
     fun on(c: Context) = prefs(c).getBoolean(ON, false)
     fun set(c: Context, on: Boolean) = prefs(c).edit().putBoolean(ON, on).apply()
 
-    /** True when the tile on disk was cut from this result, with this crop setting. */
-    fun isReady(r: ScanResult, cropped: Boolean): Boolean = try {
+    /** True when a tile has been cut from this scan at some point. */
+    fun exists(dir: File) = File(dir, DETAILS).exists()
+
+    /** True when the tile on disk was cut from this result, from the same area. */
+    fun isReady(r: ScanResult): Boolean = try {
         val o = JSONObject(File(r.dir, DETAILS).readText())
-        o.optInt("tile_version") == VERSION && o.optBoolean("tile_cropped") == cropped &&
+        o.optInt("tile_version") == VERSION && o.optString("tile_area") == r.area().flattenToString() &&
             o.optLong("tile_source") == r.colorFile.lastModified() && o.optInt("normal_strength", 1) == r.normalStrength
     } catch (e: Exception) { false }
 
     /** r is the scan's own result, not a tile. Takes a few seconds. */
-    @Synchronized fun make(r: ScanResult, cropped: Boolean) {
-        if (isReady(r, cropped)) return
+    @Synchronized fun make(r: ScanResult) {
+        if (isReady(r)) return
         val details = File(r.dir, DETAILS)
         details.delete()
         val source = r.colorFile.lastModified()
         val json = JSONObject(File(r.dir, "merge.json").readText())
-        val area = r.area(cropped)
+        val area = r.area()
         val map = r.onMap(area)
         val tiler = NativeTiler()
 
@@ -104,7 +107,7 @@ object Seamless {
 
             json.put("width", size[0]).put("height", size[1]).put("map_width", mapSize[0]).put("map_height", mapSize[1])
                 .put("crop", JSONArray(listOf(0, 0, size[0], size[1])))
-                .put("tile_version", VERSION).put("tile_cropped", cropped).put("tile_source", source)
+                .put("tile_version", VERSION).put("tile_area", area.flattenToString()).put("tile_source", source)
             save(details) { it.write(json.toString().toByteArray()) }
         } finally {
             tiler.free(plan)

@@ -91,7 +91,7 @@ object ExportJob {
     }
 
     private fun run(dir: File, out: Parts) {
-        for (name in listOf("scan.json", "shots.jsonl", "merge.json", Sweep.FORMAT, Sweep.DETAILS))
+        for (name in listOf("scan.json", "shots.jsonl", "merge.json", ScanResult.CROP_FILE, Sweep.FORMAT, Sweep.DETAILS))
             File(dir, name).takeIf { it.exists() }?.let { out.add(name, it.readBytes()) }
 
         // The sharpest photo of each position, plus the ones without flash.

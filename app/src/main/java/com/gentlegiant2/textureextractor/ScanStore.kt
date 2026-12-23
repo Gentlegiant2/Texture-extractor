@@ -1,6 +1,8 @@
 package com.gentlegiant2.textureextractor
 
 import android.content.Context
+import android.text.format.DateFormat
+import android.text.format.DateUtils
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -11,7 +13,7 @@ import java.util.Locale
 object ScanStore {
     private const val FORMAT = "yyyyMMdd-HHmmss"
 
-    class Scan(val dir: File, val title: String, val positions: Int, val bytes: Long) {
+    class Scan(val dir: File, val title: String, val positions: Int, val bytes: Long, val closeUp: Boolean) {
         val merged get() = MergeJob.isReady(dir)
     }
 
@@ -23,14 +25,25 @@ object ScanStore {
     fun list(context: Context): List<Scan> =
         (root(context).listFiles { f -> f.isDirectory } ?: emptyArray()).sortedByDescending { it.name }.map { dir ->
             val shots = File(dir, "shots.jsonl")
-            val date = try { SimpleDateFormat(FORMAT, Locale.US).parse(dir.name) } catch (e: Exception) { null }
             Scan(
                 dir,
-                (date?.let { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(it) } ?: dir.name) + if (closeUp(dir)) ", close-up" else "",
+                title(context, dir),
                 if (shots.exists()) shots.readLines().count { it.isNotBlank() } else 0,
                 (dir.listFiles() ?: emptyArray()).sumOf { it.length() },
+                closeUp(dir),
             )
         }
+
+    /** When the scan was made, in words: "Today, 6:18 PM". */
+    private fun title(context: Context, dir: File): String {
+        val date = try { SimpleDateFormat(FORMAT, Locale.US).parse(dir.name) } catch (e: Exception) { null } ?: return dir.name
+        val day = when {
+            DateUtils.isToday(date.time) -> "Today"
+            DateUtils.isToday(date.time + DateUtils.DAY_IN_MILLIS) -> "Yesterday"
+            else -> SimpleDateFormat("MMM d", Locale.getDefault()).format(date)
+        }
+        return "$day, ${DateFormat.getTimeFormat(context).format(date)}"
+    }
 
     private fun closeUp(dir: File) = try {
         JSONObject(File(dir, "scan.json").readText()).optString("mode") == ScanMode.CLOSE.name

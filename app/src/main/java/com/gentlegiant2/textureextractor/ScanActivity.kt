@@ -9,6 +9,8 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.SurfaceTexture
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Bundle
 import android.os.SystemClock
 import android.os.VibrationEffect
@@ -23,6 +25,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import java.io.File
 import kotlin.concurrent.thread
@@ -37,7 +40,11 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     private lateinit var mode: ScanMode
     private lateinit var preview: TextureView
     private lateinit var status: TextView
-    private lateinit var info: TextView
+    private lateinit var count: TextView
+    private lateinit var beside: TextView
+    private lateinit var progress: ProgressBar
+    private lateinit var hint: TextView
+    private lateinit var caption: TextView
     private lateinit var map: MapView
     private lateinit var detail: ImageView
     private lateinit var dir: File
@@ -48,33 +55,48 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     private var problemUntil = 0L
     private var sweeping = false
     private var sweepFrames = 0
-    private lateinit var sweepButton: Button
+    private lateinit var sweepTool: Tool
     private lateinit var autoButton: Button
+    private lateinit var shutter: View
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         mode = ScanMode.valueOf(intent.getStringExtra(MODE) ?: ScanMode.NORMAL.name)
         dir = ScanStore.newDir(this)
-        val dp = resources.displayMetrics.density
-        val pad = (12 * dp).toInt()
-
         preview = TextureView(this).apply {
             surfaceTextureListener = this@ScanActivity
             setOnClickListener { if (!sweeping) camera?.shootNow() }
         }
-        status = TextView(this).apply {
-            textSize = 22f
-            setTextColor(Color.WHITE)
+        status = label("Starting camera", 15f, medium = true).apply {
             gravity = Gravity.CENTER
-            setPadding(pad, pad, pad, pad)
-            setBackgroundColor(0xa0000000.toInt())
-            text = "Starting camera"
+            background = rounded(Ui.GLASS, dp(22))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
         }
-        map = MapView(this, mode)
-        detail = ImageView(this)
-        val corner = (110 * dp).toInt()
-        val mapSize = (150 * dp).toInt()
+        autoButton = pill("Auto", Ui.ACCENT, Ui.ON_ACCENT, 44, 22, 13f) {
+            auto = !auto
+            camera?.auto = auto
+            showAuto()
+        }
+        map = MapView(this, mode).apply {
+            background = rounded(Ui.GLASS, dp(16))
+            roundCorners(dp(16))
+        }
+        detail = ImageView(this).apply {
+            roundCorners(dp(16))
+            foreground = rounded(0, dp(16), Color.WHITE, dp(2))
+            contentDescription = "Sharpness check of the last shot"
+            visibility = View.GONE
+        }
+        val top = LinearLayout(this).apply {
+            setPadding(dp(12), dp(8), dp(12), 0)
+            addView(iconButton(R.drawable.ic_close, "Close", Ui.GLASS) { finish() }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            addView(FrameLayout(context).apply {
+                addView(status, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER_HORIZONTAL))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(8); rightMargin = dp(8) })
+            addView(autoButton, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)))
+            clearOfBars(bottom = false)
+        }
         val frame = object : FrameLayout(this) {
             // The preview is 3:4, so the box has to be too or the picture would stretch.
             override fun onMeasure(w: Int, h: Int) {
@@ -83,49 +105,70 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             }
         }.apply {
             addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-            addView(status, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
-            addView(map, FrameLayout.LayoutParams(mapSize, mapSize, Gravity.BOTTOM or Gravity.START))
-            addView(detail, FrameLayout.LayoutParams(corner, corner, Gravity.BOTTOM or Gravity.END))
+            addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+            addView(map, FrameLayout.LayoutParams(dp(128), dp(128), Gravity.BOTTOM or Gravity.START)
+                .apply { setMargins(dp(12), 0, 0, dp(12)) })
+            addView(detail, FrameLayout.LayoutParams(dp(100), dp(100), Gravity.BOTTOM or Gravity.END)
+                .apply { setMargins(0, 0, dp(12), dp(12)) })
         }
-        info = TextView(this).apply {
-            textSize = 16f
-            setTextColor(Color.WHITE)
-            setPadding(pad, pad, pad, pad)
+
+        count = label("", 16f, medium = true)
+        beside = label("", 12f, Ui.DIM)
+        progress = progressLine()
+        hint = label("", 14f)
+        caption = label("", 12f, Ui.DIM)
+        shutter = View(this).apply {
+            val ring = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0); setStroke(dp(3), Ui.TEXT) }
+            val disc = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Ui.TEXT) }
+            val both = LayerDrawable(arrayOf(ring, disc)).apply { setLayerInset(1, dp(7), dp(7), dp(7), dp(7)) }
+            background = pressable(both, dp(38))
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Take a shot now"
+            setOnClickListener { if (!sweeping) camera?.shootNow() }
         }
-        sweepButton = Button(this).apply {
-            text = "Shine sweep"
-            isEnabled = false
-            setOnClickListener { setSweep(!sweeping) }
-        }
-        autoButton = Button(this).apply {
-            text = "Auto: on"
-            setOnClickListener {
-                auto = !auto
-                camera?.auto = auto
-                text = if (auto) "Auto: on" else "Auto: off"
-            }
-        }
-        val finishButton = Button(this).apply {
-            text = "Finish"
-            setOnClickListener { finish() }
-        }
-        val buttons = LinearLayout(this).apply {
-            addView(autoButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(sweepButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.3f))
-            addView(finishButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        sweepTool = Tool(this, R.drawable.ic_sweep, "Shine sweep") { setSweep(!sweeping) }
+        val finishTool = Tool(this, R.drawable.ic_check, "Finish") { finish() }.apply { tint(Ui.ACCENT) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.BOTTOM
+                addView(count, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(beside)
+            })
+            addView(progress, LinearLayout.LayoutParams(MATCH_PARENT, dp(6)).apply { topMargin = dp(8) })
+            addView(hint, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+            addView(caption, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            addView(View(context), LinearLayout.LayoutParams(0, 0, 1f))
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(sweepTool, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(FrameLayout(context).apply {
+                    addView(shutter, FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(finishTool, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            })
+            clearOfBars(top = false)
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            fitsSystemWindows = true
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(Ui.BG)
             addView(frame, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(info, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(buttons, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         })
         showProgress()
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
         }
+    }
+
+    private fun showAuto() {
+        val ink = if (auto) Ui.ON_ACCENT else Ui.TEXT
+        autoButton.text = if (auto) "Auto" else "Auto off"
+        autoButton.setTextColor(ink)
+        autoButton.background = pressable(rounded(if (auto) Ui.ACCENT else Ui.GLASS, dp(22)), dp(22))
+        autoButton.stateDescription = if (auto) "On" else "Off"
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
@@ -165,9 +208,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     private fun setSweep(on: Boolean) {
         sweeping = on
         camera?.sweep(on)
-        sweepButton.text = if (on) "End sweep" else "Shine sweep"
-        autoButton.isEnabled = !on
-        detail.visibility = if (on) View.GONE else View.VISIBLE
+        detail.visibility = if (on || shots.isEmpty()) View.GONE else View.VISIBLE
         showProgress()
     }
 
@@ -201,6 +242,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
         this.shots = shots
         this.detail.setImageBitmap(detail)
+        if (!sweeping) this.detail.visibility = View.VISIBLE
         if (shots.size == 1) preview.getBitmap(240, 320)?.let { thumb ->
             thread {
                 try {
@@ -223,17 +265,27 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
 
     private fun showProgress() {
         map.show(shots)
-        sweepButton.isEnabled = sweeping || shots.size >= 3
+        sweepTool.usable(sweeping || shots.size >= 3)
+        sweepTool.name(if (sweeping) "End sweep" else "Shine sweep")
+        sweepTool.tint(if (sweeping) Ui.ACCENT else Ui.TEXT)
+        shutter.usable(!sweeping)
+        autoButton.usable(!sweeping)
         if (sweeping) {
-            info.text = "Shine sweep: ${map.painted()}% of the scanned area, $sweepFrames frames\n" +
-                "Move slowly in lanes, about ${if (mode == ScanMode.CLOSE) "1" else "3"} cm apart, at the same height as the photos. " +
-                "Fill the map with blue, then end the sweep"
+            val painted = map.painted()
+            count.text = "Shine sweep · $painted%"
+            beside.text = "$sweepFrames frames"
+            progress.progress = painted
+            hint.text = "Move slowly in lanes about ${if (mode == ScanMode.CLOSE) "1" else "3"} cm apart, at the same height as the photos"
+            caption.text = "Fill the map with blue, then end the sweep"
             return
         }
         val c = Coverage(shots, mode.step, mode.spacing)
-        info.text = "${mode.title}, ${mode.distance.toInt()} cm away: ${shots.size} shots (about ${Coverage.RECOMMENDED} recommended)\n" +
-            "Normals: ${c.normals}    Resolution: ${c.resolution}\n${c.hint}\n\n" +
-            if (sweepFrames > 0) "Sweep saved: $sweepFrames frames, ${map.painted()}% of the area" else "Tap the picture to shoot by hand"
+        count.text = "${shots.size} ${if (shots.size == 1) "shot" else "shots"}"
+        beside.text = "about ${Coverage.RECOMMENDED} recommended"
+        progress.progress = min(100, shots.size * 100 / Coverage.RECOMMENDED)
+        hint.text = c.hint
+        caption.text = "${mode.title}, ${mode.distance.toInt()} cm away · normals ${c.normals} · resolution ${c.resolution}" +
+            if (sweepFrames > 0) "\nSweep saved: $sweepFrames frames, ${map.painted()}% of the area" else ""
     }
 
     /**
@@ -248,16 +300,14 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         private var viewX = 0.0
         private var viewY = 0.0
         private var zoom = 0.0
-        private val patch = Paint().apply { color = 0x30ffb300 }
+        private val patch = Paint().apply { color = 0x30d4f25a }
         private val grid = Paint().apply { color = 0x30ffffff; strokeWidth = 1f }
-        private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xffffb300.toInt() }
+        private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Ui.ACCENT }
         private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.STROKE
             strokeWidth = 4f
         }
-
-        init { setBackgroundColor(0xa0000000.toInt()) }
 
         // Swept squares of half a cm (a quarter in close-up), and the part of them inside the area worth sweeping.
         private val square = mode.brush / 3.4

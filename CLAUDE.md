@@ -9,7 +9,9 @@ textures with normal and height maps. Target phone: Galaxy S26 Ultra.
   parallax gives large shapes and changing shading gives fine normals.
 - Main lens (camera 0) at about 15 cm: 12.5 MP RAW, focal length about 2829 px, only 3-4 mm depth of field.
   Samsung gives apps no full resolution RAW. RAW runs at about 17 ms per frame.
-- Close-up mode (`ScanMode.CLOSE`) uses the ultrawide (camera 2) at about 5 cm: about 1.7x finer detail, a third of the area.
+- The two modes are shown as Normal and Macro. In Normal the user picks the height (12-40 cm, 15 by default) from the
+  library screen. `ScanSetup` scales spacing, coverage map and advice with it, and `scan.json` keeps it as `height_cm`.
+- Macro (`ScanMode.CLOSE`) uses the ultrawide (camera 2) at about 5 cm: about 1.7x finer detail, a third of the area.
   Experimental, because the phone may shade part of the picture that close. A scan never mixes modes.
 - Move, pause, move. Refocus at every position (hand drift exceeds the depth of field). Exposure is locked at the
   first shot and only lowered if highlights clip. RAW is linear, so exposure and ISO are recorded per frame.
@@ -22,7 +24,7 @@ Camera check (done) -> guided capture (done) -> merge of the whole area (done) -
 roughness and relief from the sweep, room light and glare removed, flat stays flat, sharper color (0.9) -> purple glare fix,
 video-style sweep, photographed surroundings in 3D, seamless tiling (0.10) -> new look and Layers icon, manual crop,
 repeat slider, rotate and blur the surroundings (0.11, works on the phone) -> 3D menu that swipes away,
-seamless switch in the 3D view (0.12)
+seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro names (0.13)
 
 ## To do
 - Tracker: use the gyro to correct for tilt and twist, and log match score and gyro readings during scans to see why

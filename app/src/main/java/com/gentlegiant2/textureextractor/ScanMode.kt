@@ -17,5 +17,27 @@ enum class ScanMode(
     /** The main lens. */
     NORMAL("Normal", 15.0, 12.0, 19.0, 8.1, 10.8, 2.0, 7.0, 4.5, 1.7),
     /** The ultrawide lens, which can focus much closer. */
-    CLOSE("Close-up", 5.0, 4.4, 6.5, 4.7, 6.2, 1.0, 4.0, 2.5, 0.7),
+    CLOSE("Macro", 5.0, 4.4, 6.5, 4.7, 6.2, 1.0, 4.0, 2.5, 0.7),
+}
+
+/**
+ * A mode at the chosen height, in cm. Only the main lens can be held higher or lower. What a photo covers, and every
+ * distance on the surface, grows with the height.
+ */
+class ScanSetup(val mode: ScanMode, height: Double = mode.distance) {
+    companion object {
+        const val LOWEST = 12
+        const val HIGHEST = 40
+    }
+
+    val distance = if (mode == ScanMode.NORMAL) height.coerceIn(LOWEST.toDouble(), HIGHEST.toDouble()) else mode.distance
+    private val times = distance / mode.distance
+    val nearest = mode.nearest * times
+    val farthest = mode.farthest * times
+    val halfWidth = mode.halfWidth * times
+    val halfHeight = mode.halfHeight * times
+    val step = mode.step * times
+    val reach = mode.reach * times
+    val spacing = mode.spacing * times
+    val brush = mode.brush * times
 }

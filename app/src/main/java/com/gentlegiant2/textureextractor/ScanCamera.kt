@@ -49,7 +49,7 @@ class ScanCamera(
     context: Context,
     private val texture: SurfaceTexture,
     private val dir: File,
-    private val mode: ScanMode,
+    private val setup: ScanSetup,
     /** Shots from earlier in this scan, if the app was left and reopened. */
     earlier: List<Pair<Double, Double>>,
     private val listener: Listener,
@@ -99,6 +99,7 @@ class ScanCamera(
         var spin = 0f
     }
 
+    private val mode = setup.mode
     private val manager = context.getSystemService(CameraManager::class.java)
     private val sensors = context.getSystemService(SensorManager::class.java)
     private val id = if (mode == ScanMode.CLOSE) findCloseLens() else "0"
@@ -294,12 +295,12 @@ class ScanCamera(
             return
         }
         // Faster than this, the frames themselves are blurred.
-        val tooFast = speed > mode.distance * 1.2
+        val tooFast = speed > setup.distance * 1.2
         listener.onStatus(when {
             wrongLens -> "Phone switched lens. Back up a little"
             !tracker.locked -> "Lost track. Slow down"
             tooFast -> "Too fast, not recording. Slow down"
-            speed > mode.distance * 0.7 -> "Slower"
+            speed > setup.distance * 0.7 -> "Slower"
             else -> "Sweeping"
         }, distance, originX, originY)
         // A picked frame whose picture never came.
@@ -308,7 +309,7 @@ class ScanCamera(
             sweepWaiting = max(0, sweepWaiting - 1)
         }
         sweepSeen = t
-        val far = hypot(originX - sweepX, originY - sweepY) > mode.brush * 0.45
+        val far = hypot(originX - sweepX, originY - sweepY) > setup.brush * 0.45
         if (!wrongLens && !tooFast && sweepWaiting < 3 && (far || (!tracker.locked && now - sweepAsked > 250))) {
             val wanted = Wanted(SweepShot(originX, originY, distance, speed, tracker.locked), r, now)
             sweepX = originX
@@ -526,7 +527,7 @@ class ScanCamera(
         distance = r.get(CaptureResult.LENS_FOCUS_DISTANCE)?.takeIf { it > 0.05f }?.let { 100.0 / it }
 
         // Sensor axes to screen axes: the sensor sits a quarter turn from the upright screen.
-        val cmPerPx = (distance ?: mode.distance) / (focalPx / rawSize.width * Tracker.W)
+        val cmPerPx = (distance ?: setup.distance) / (focalPx / rawSize.width * Tracker.W)
         originX += (tracker.y - lastTrackY) * cmPerPx
         originY += (tracker.x - lastTrackX) * cmPerPx
         val moving = hypot(tracker.x - lastTrackX, tracker.y - lastTrackY) * cmPerPx * 1000 / (now - lastStep).coerceIn(5L, 1000L)
@@ -546,7 +547,7 @@ class ScanCamera(
         // A real move lasts longer than the buzz after a shot.
         if (still) stillAt = now else if (now - stillAt > 250) stirred = true
         val steady = steadySince != 0L && now - steadySince > 200
-        val step = mode.step * (distance ?: mode.distance) / mode.distance
+        val step = setup.step * (distance ?: setup.distance) / setup.distance
         val moved = !shotHere || (lostSinceShot && stirred) || hypot(originX - shotX, originY - shotY) > step
 
         val lens = r.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
@@ -783,7 +784,7 @@ class ScanCamera(
 
     private fun describeScan(o: JSONObject) {
         fun floats(v: FloatArray?) = JSONArray().also { a -> v?.forEach { a.put(it.toDouble()) } }
-        o.put("mode", mode.name).put("camera", id).put("lens", mainLens ?: JSONObject.NULL)
+        o.put("mode", mode.name).put("height_cm", setup.distance).put("camera", id).put("lens", mainLens ?: JSONObject.NULL)
             .put("width", rawSize.width).put("height", rawSize.height)
             .put("intrinsics", floats(cc.get(CC.LENS_INTRINSIC_CALIBRATION)))
             .put("distortion", floats(cc.get(CC.LENS_DISTORTION)))

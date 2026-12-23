@@ -81,6 +81,8 @@ object MergeJob {
         val darks = ArrayList<String>()
         val darkNumbers = ArrayList<Double>()
         fun light(f: JSONObject) = f.optDouble("exposure_ns", 0.0) * f.optDouble("iso", 0.0) / 1e6
+        val lens = JSONObject(File(d, "scan.json").readText())
+        val usual = lens.optDouble("height_cm", 15.0)
         val lines = File(d, "shots.jsonl").readLines().filter { it.isNotBlank() }.take(MAX_POSITIONS)
         for (line in lines) {
             val o = JSONObject(line)
@@ -99,10 +101,9 @@ object MergeJob {
                 positions += o.getInt("position")
                 places += o.getDouble("x_cm")
                 places += o.getDouble("y_cm")
-                places += o.optDouble("distance_cm", 15.0)
+                places += o.optDouble("distance_cm", usual)
             }
         }
-        val lens = JSONObject(File(d, "scan.json").readText())
         // Android lists focal length x and y, then the center x and y.
         fun at(list: String, i: Int) = lens.optJSONArray(list)?.optDouble(i, 0.0)?.takeIf { it.isFinite() } ?: 0.0
         val optics = doubleArrayOf(at("intrinsics", 0).takeIf { it > 0 } ?: 2829.0, at("intrinsics", 2), at("intrinsics", 3)) +

@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -27,7 +28,7 @@ class NativeAi {
     external fun tiles(handle: Long): Int
     external fun tile(handle: Long, index: Int, input: ByteBuffer)
     external fun add(handle: Long, index: Int, answer: ByteBuffer)
-    external fun finish(handle: Long, normals: Bitmap, height: ByteBuffer, leastRange: Double): Double
+    external fun finish(handle: Long, normals: Bitmap, height: ByteBuffer, leastRange: Double, measured: ByteBuffer?, measuredRange: Double, angles: Float): Double
 }
 
 /** Normal and height maps guessed from the color picture by the DeepBump network, kept next to the measured ones, which
@@ -47,7 +48,7 @@ object AiNormals {
     private const val MODEL_SHA256 = "3a2ababc5fa652b19040a0f3d639b71826368e52ad805cf70ffb0e7c96a54d67"
     private const val SIDE = 3072           // The longest side the network is given.
     private const val TILE = 256
-    private const val VERSION = 1           // Raise this when the AI maps improve, so older ones are made again.
+    private const val VERSION = 2           // Raise this when the AI maps improve, so older ones are made again.
 
     fun on(d: File) = File(d, SWITCH).exists()
     fun set(d: File, on: Boolean) { if (on) File(d, SWITCH).createNewFile() else File(d, SWITCH).delete() }
@@ -59,6 +60,7 @@ object AiNormals {
         o.takeIf {
             it.getInt("version") == VERSION && it.getLong("picture") == File(d, MergeJob.MERGED).lastModified() &&
                 it.getInt("map_width") == merge.getInt("map_width") && it.getInt("map_height") == merge.getInt("map_height") &&
+                it.optDouble("angles", 0.0) == merge.optDouble("shape_from_angles", 0.0) &&
                 File(d, NORMAL).exists() && File(d, HEIGHT).exists()
         }
     } catch (e: Exception) { null }
@@ -184,6 +186,11 @@ object AiNormals {
         val mmPerPixel = merge.getDouble("mm_per_map_pixel")
         val color = File(d, MergeJob.MERGED)
         val made = color.lastModified()
+        // A shape measured from the shots' angles is geometry, not a guess, so it goes underneath.
+        val angles = merge.optDouble("shape_from_angles", 0.0)
+        val measured = if (angles > 0) ByteBuffer.allocateDirect(mapW * mapH * 2).also { b ->
+            FileInputStream(File(d, MergeJob.HEIGHT)).channel.use { c -> while (b.hasRemaining()) check(c.read(b) >= 0) { "the height map is cut short" } }
+        } else null
 
         val native = NativeAi()
         val small = picture(color, min(max(mapW, mapH), SIDE))
@@ -220,7 +227,8 @@ object AiNormals {
             val heightPart = File(d, "$HEIGHT.tmp")
             try {
                 val height = ByteBuffer.allocateDirect(mapW * mapH * 2)
-                val range = native.finish(job, normal, height, 0.3 / mmPerPixel)
+                val measuredRange = if (measured != null) merge.getDouble("height_range_mm") / mmPerPixel else 0.0
+                val range = native.finish(job, normal, height, 0.3 / mmPerPixel, measured, measuredRange, angles.toFloat())
                 check(range >= 0) { "making the maps failed" }
                 FileOutputStream(heightPart).channel.use { c -> while (height.hasRemaining()) c.write(height) }
                 check(normalPart.outputStream().buffered().use { normal.compress(Bitmap.CompressFormat.PNG, 100, it) }) { "writing failed" }
@@ -228,7 +236,7 @@ object AiNormals {
                 check(normalPart.renameTo(File(d, NORMAL)) && heightPart.renameTo(File(d, HEIGHT))) { "saving failed" }
                 // Written last: it says the two maps are whole.
                 File(d, DETAILS).writeText(JSONObject().put("version", VERSION).put("picture", made)
-                    .put("map_width", mapW).put("map_height", mapH).put("height_range_mm", range * mmPerPixel).toString())
+                    .put("map_width", mapW).put("map_height", mapH).put("height_range_mm", range * mmPerPixel).put("angles", angles).toString())
             } finally {
                 normal.recycle()
                 normalPart.delete()

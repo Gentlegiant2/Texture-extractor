@@ -101,7 +101,11 @@ public:
 
     // After all tiles: normals (RGBA, green up) and 16 bit heights at the size of the app's maps. Returns the height range
     // in map pixels, never less than leastRange, so that a flat answer stays flat.
-    double finish(int mapW, int mapH, uint8_t* normals, size_t strideBytes, uint16_t* height, double leastRange) {
+    // "measured" is the engine's height map, "measuredRange" its range in map pixels, and "angles" how much of it was
+    // measured from the shots' angles. That part is plain geometry: it gives the shape, and the network only the fine
+    // detail, because it guesses from color and may take a raised spot for a dent.
+    double finish(int mapW, int mapH, uint8_t* normals, size_t strideBytes, uint16_t* height, double leastRange,
+                  const uint16_t* measured = nullptr, double measuredRange = 0, float angles = 0) {
         removeLean();
         const std::vector<uint8_t> inside = shrink(16);
         const size_t n = (size_t)w * h;
@@ -146,9 +150,13 @@ public:
         }
         for (auto& c : out) std::vector<float>().swap(c);
 
+        std::vector<float> shape;
+        if (measured && angles > 0) shape = underShape(mapW, mapH, measured, measuredRange, angles, gx, gy, normals, strideBytes);
+
         // Added up over long distances, the network's small errors would turn into hills. A strong pull towards flat
         // keeps only the detail, a few millimeters across.
-        const std::vector<float> z = Merger::integrateSlopes(std::move(gx), std::move(gy), mapW, mapH, 3.f);
+        std::vector<float> z = Merger::integrateSlopes(std::move(gx), std::move(gy), mapW, mapH, 3.f);
+        if (!shape.empty()) for (size_t i = 0; i < m; i++) z[i] += shape[i];
         std::vector<float> some;
         for (size_t i = 0; i < m; i += 7) {
             const size_t x = i % mapW * w / mapW, y = i / mapW * h / mapH;
@@ -172,6 +180,68 @@ private:
     int w, h, across = 1, down = 1, whole = 0;
     std::vector<float> gray, window, weight, out[3], total[3];
     std::vector<uint8_t> seen;
+
+    // Puts the network's detail on the measured shape. Rewrites the normals, leaves in gx and gy only the slopes that
+    // still need to be added up, and returns the measured heights they go on top of, in map pixels.
+    static std::vector<float> underShape(int w, int h, const uint16_t* measured, double range, float angles,
+                                         std::vector<float>& gx, std::vector<float>& gy, uint8_t* normals, size_t strideBytes) {
+        const size_t n = (size_t)w * h;
+        std::vector<float> z(n), mx(n), my(n), steep(n);
+        for (size_t i = 0; i < n; i++) z[i] = (float)(measured[i] * range / 65535);
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            const size_t i = (size_t)y * w + x;
+            mx[i] = (z[x < w - 1 ? i + 1 : i] - z[x > 0 ? i - 1 : i]) / 2;
+            my[i] = (z[y < h - 1 ? i + w : i] - z[y > 0 ? i - w : i]) / 2;
+            steep[i] = std::hypot(mx[i], my[i]);
+        }
+        blur(steep, w, h, 3);
+        std::vector<float> broadX = gx, broadY = gy;
+        blur(broadX, w, h, 4);
+        blur(broadY, w, h, 4);
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            const size_t i = (size_t)y * w + x;
+            // Where the measured surface is steep, the network is only listened to as far as it agrees which way it leans.
+            const float s = steep[i] / 0.08f, flat = 1 / (1 + s * s);
+            const float len2 = std::hypot(mx[i], my[i]) * std::hypot(broadX[i], broadY[i]);
+            const float agree = len2 > 1e-6f ? std::max(0.f, (mx[i] * broadX[i] + my[i] * broadY[i]) / len2) : 0;
+            const float keep = flat + (1 - flat) * agree * agree;
+            const float dx = angles * keep * (gx[i] - broadX[i]) + (1 - angles) * gx[i];
+            const float dy = angles * keep * (gy[i] - broadY[i]) + (1 - angles) * gy[i];
+            gx[i] = dx;
+            gy[i] = dy;
+            const float vx = -(angles * mx[i] + dx), vy = angles * my[i] + dy, len = std::sqrt(vx * vx + vy * vy + 1);
+            uint8_t* p = normals + (size_t)y * strideBytes + (size_t)x * 4;
+            p[0] = (uint8_t)std::lround(127.5f + 127.5f * vx / len);
+            p[1] = (uint8_t)std::lround(127.5f + 127.5f * vy / len);
+            p[2] = (uint8_t)std::lround(127.5f + 127.5f / len);
+            p[3] = 255;
+        }
+        for (float& v : z) v *= angles;
+        return z;
+    }
+
+    // The average over a square around each spot.
+    static void blur(std::vector<float>& a, int w, int h, int r) {
+        std::vector<float> t(a.size());
+        for (int y = 0; y < h; y++) {
+            const float* row = a.data() + (size_t)y * w;
+            double s = 0;
+            for (int x = -r; x <= r; x++) s += row[std::clamp(x, 0, w - 1)];
+            for (int x = 0; x < w; x++) {
+                t[(size_t)y * w + x] = (float)(s / (2 * r + 1));
+                s += row[std::min(x + r + 1, w - 1)] - row[std::max(x - r, 0)];
+            }
+        }
+        std::vector<double> s(w, 0);
+        for (int y = -r; y <= r; y++) for (int x = 0; x < w; x++) s[x] += t[(size_t)std::clamp(y, 0, h - 1) * w + x];
+        for (int y = 0; y < h; y++) {
+            const size_t add = (size_t)std::min(y + r + 1, h - 1) * w, drop = (size_t)std::max(y - r, 0) * w;
+            for (int x = 0; x < w; x++) {
+                a[(size_t)y * w + x] = (float)(s[x] / (2 * r + 1));
+                s[x] += t[add + x] - t[drop + x];
+            }
+        }
+    }
 
     static int mirror(int i, int n) {
         if (n < 2) return 0;

@@ -43,6 +43,8 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
     val sweepUsed = o.optInt("sweep_used")
     /** Share of the light in the photos that came from the room and not the flash. */
     val roomLight = o.optDouble("room_light", 0.0)
+    /** How much of the shape was measured from the shots' angles, because the room light drowned the flash. */
+    val fromAngles = o.optDouble("shape_from_angles", 0.0)
     val whiteFromFlash = o.optBoolean("white_from_flash")
     val positions = o.getInt("positions")
     val positionsUsed = o.getInt("positions_used")

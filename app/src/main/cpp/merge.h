@@ -47,6 +47,7 @@ struct MergeStats {
     double steepness = 0;        // Usual slope of the relief, where 1 is 45 degrees.
     int sweepUsed = 0;           // Sweep frames that found their place.
     double roomShare = 0;        // Share of the light in the photos that the room gave and not the flash.
+    double shapeFromAngles = 0;  // How much of the relief was measured from the shots' angles instead of the light.
     bool lensCorrected = false;  // The reported lens distortion made the shots fit together better.
     bool mapsGuessed = false;    // Too few positions to measure relief, so it is guessed from brightness.
 };

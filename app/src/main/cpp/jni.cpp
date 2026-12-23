@@ -90,12 +90,12 @@ Java_com_gentlegiant2_textureextractor_NativeMerger_prepare(JNIEnv* env, jobject
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_gentlegiant2_textureextractor_NativeMerger_stats(JNIEnv* env, jobject, jlong h) {
     const MergeStats& s = get(h)->stats();
-    const jdouble v[22] = {(double)s.positions, (double)s.positionsUsed, (double)s.framesUsed, (double)s.width, (double)s.height, s.scale, s.whiteFromFlash ? 1.0 : 0.0,
+    const jdouble v[23] = {(double)s.positions, (double)s.positionsUsed, (double)s.framesUsed, (double)s.width, (double)s.height, s.scale, s.whiteFromFlash ? 1.0 : 0.0,
         (double)s.crop[0], (double)s.crop[1], (double)s.crop[2], (double)s.crop[3], (double)s.mapWidth, (double)s.mapHeight,
         s.heightRange, s.mapsGuessed ? 1.0 : 0.0, s.mmPerMapPixel,
-        s.roughness, s.roughnessMeasured, s.lensCorrected ? 1.0 : 0.0, (double)s.sweepUsed, s.steepness, s.roomShare};
-    jdoubleArray a = env->NewDoubleArray(22);
-    if (a) env->SetDoubleArrayRegion(a, 0, 22, v);
+        s.roughness, s.roughnessMeasured, s.lensCorrected ? 1.0 : 0.0, (double)s.sweepUsed, s.steepness, s.roomShare, s.shapeFromAngles};
+    jdoubleArray a = env->NewDoubleArray(23);
+    if (a) env->SetDoubleArrayRegion(a, 0, 23, v);
     return a;
 }
 

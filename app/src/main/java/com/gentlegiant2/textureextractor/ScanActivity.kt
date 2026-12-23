@@ -369,7 +369,8 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             count.text = "Shine sweep · $painted%"
             beside.text = "$sweepFrames frames"
             progress.progress = painted
-            hint.text = "Move slowly in lanes about ${(setup.brush * 1.7).roundToInt()} cm apart, at the same height as the photos"
+            hint.text = if (roomy) "The room is too bright for the sweep to measure shine. Dim the light, or end the sweep"
+                else "Move slowly in lanes about ${(setup.brush * 1.7).roundToInt()} cm apart, at the same height as the photos"
             caption.text = "Fill the map with blue, then end the sweep"
             return
         }
@@ -379,7 +380,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         progress.progress = min(100, shots.size * 100 / Coverage.RECOMMENDED)
         hint.text = when {
             !heightSet -> "Hold the phone level and as high as you want to scan from, then tap Set height"
-            roomy -> "The room light is much stronger than the flash, so shine and bumps can't be measured well. Dim it or scan lower"
+            roomy -> "The room light is much stronger than the flash, so shine can't be measured and fine detail suffers. Dim it or scan lower"
             else -> c.hint
         }
         val away = if (heightSet) "${setup.distance.toInt()} cm away" else "height not set"

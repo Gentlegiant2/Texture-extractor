@@ -26,7 +26,8 @@ roughness and relief from the sweep, room light and glare removed, flat stays fl
 video-style sweep, photographed surroundings in 3D, seamless tiling (0.10) -> new look and Layers icon, manual crop,
 repeat slider, rotate and blur the surroundings (0.11, works on the phone) -> 3D menu that swipes away,
 seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro names (0.14) -> color settings in the 3D view (0.15) ->
-level guide, far scans in a lit room (0.16) -> New method and AI normals switches (0.17)
+level guide, far scans in a lit room (0.16) -> New method and AI normals switches (0.17) ->
+shape from the shots' angles in a lit room, AI normals build on it, sturdier tracking
 
 ## Level guide (Level.kt, LevelView.kt)
 A spirit level over the preview, from the game rotation vector. The way to hold the phone is taken at Set height (Macro:
@@ -41,6 +42,20 @@ its light from the room: shine came out as blobs and relief as streaks. Since 0.
 - The app warns while scanning when a flash-off frame is over 0.55 as bright as a lit one.
 - The merge measures the room's share (`room_light` in merge.json). From 0.5 to 0.75 it fades shine to one value and calms
   fine relief. Close scans (share about 0.2) are unaffected.
+
+## Shape from the shots' angles (angleShape in merge.cpp)
+For rooms that drown the flash, where shading and glare say nothing. Each shot sees the surface from another place, so
+height comes from parallax alone: a plane sweep over +-12 half resolution pixels around the flow based grid, on tiles,
+with the leftover lens error solved as a pattern fixed in the picture (`fitSlides`, shared with `broadShape`). The outer 48 px
+of each picture are ignored (the lens error is wildest there). Then a confidence weighted, outlier rejecting surface fit,
+broad bends removed, and fade to flat where few shots looked. Used with the New method when `flashTrust` is below 1, mixed
+by `1 - flashTrust` (`shape_from_angles` in merge.json). Good light is untouched: byte identical to before.
+Real diamond plate (room 0.89): treads came out, about 1.2 mm and the right way up, where the maps had been empty.
+Simulated tread plate: match with truth 0.63 -> 0.93, depth 0.06 -> 0.71 of true. Flat concrete stays flat. About +4 s.
+Needs 3 shots from different places. Fine grain and roughness still cannot be measured in such light.
+When it is in use, AI normals take the shape from it and add only the network's fine detail (`underShape` in ai.h): the
+network reads color, so it took dark or shaded things for dents. Where the measured surface is steep, its detail counts
+only as far as it leans the same way.
 
 ## New method switch (0.17)
 Per scan, in the result screen's menu, on unless a file `old_method` is there. Off measures exactly as 0.16 did (maps were
@@ -72,9 +87,15 @@ To remove the AI part:
    `aiTick`, subtitle, details, save name), `ScanResult.kt` (`aiMaps`, `ai`), `Seamless.kt` (`ai_maps`).
 5. Phones still hold `files/deepbump256.onnx` and the `ai_*` files in scans: have one version delete them on start.
 
+## Tracker (Tracker.kt)
+Translation only, on 160x120 preview pictures. It lost track in 8-23% of frames on a real plate because the key picture
+went stale with a little twist or height change, and the repeating pattern made it jump a period. Now: the frame before
+takes over as key when the key scores under 0.8, the search is centred on the expected shift, and nearer peaks are
+preferred. Simulated on real scans: nearly no losses. Not yet confirmed on the phone.
+
 ## To do
-- Tracker: use the gyro to correct for tilt and twist, and log match score and gyro readings during scans to see why
-  tracking drops.
+- Tracker: if it still drops on the phone, use the gyro, and log match scores during scans.
+- Sweep frames are unused in a lit room. They could add viewpoints to the shape from angles.
 
 ## Merge (app/src/main/cpp)
 `merge.cpp` is plain C++ with no Android code, so it can be compiled and tested on a computer.

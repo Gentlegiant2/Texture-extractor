@@ -34,7 +34,7 @@ object MergeJob {
     const val HEIGHT = "height.r16"
     private const val MAX_POSITIONS = 40
     /** Raise this when merging improves, so older results are redone when opened. */
-    private const val ENGINE = 8
+    private const val ENGINE = 9
     /** A file of this name in a scan means the "New method" switch is off for it. */
     private const val OLD_METHOD = "old_method"
     /** What a merge makes that depends on the method. The color picture hardly does, so it stays where it is. */
@@ -215,7 +215,7 @@ object MergeJob {
                     .put("crop", JSONArray(s.slice(7..10).map { it.toInt() }))
                     .put("map_width", mapW).put("map_height", mapH)
                     .put("height_range_mm", s[13]).put("maps_guessed", s[14] > 0).put("mm_per_map_pixel", s[15])
-                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("sweep_used", s[19].toInt()).put("room_light", s[21]).put("normal_strength", strength).put("new_method", newMethod).put("engine", ENGINE)
+                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("sweep_used", s[19].toInt()).put("room_light", s[21]).put("shape_from_angles", s[22]).put("normal_strength", strength).put("new_method", newMethod).put("engine", ENGINE)
                     .put("seconds", (SystemClock.elapsedRealtime() - started) / 1000).toString())
                 // The merged image goes last, because its presence means the result is complete.
                 if (!single.renameTo(File(d, SINGLE)) || !merged.renameTo(File(d, MERGED))) return "Could not save the merged image"

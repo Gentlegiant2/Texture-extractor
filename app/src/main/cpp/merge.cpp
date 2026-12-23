@@ -2625,10 +2625,50 @@ struct Merger::Impl {
     // Broad shapes: raised spots slide differently between views. What is left of the lens's distortion slides too, but
     // stays fixed in the picture while the surface moves, so with many views the two can be told apart. Heights in half
     // pixels on the working grid. Only what two halves of the pictures agree on is kept, so a flat surface stays flat.
-    Img broadShape(const std::vector<int>& used, const std::vector<Pose>& pose, const Mat& toPlane) const {
-        const int gw = CW / NODE + 2, gh = CH / NODE + 2, n = gw * gh, K = (int)used.size(), DW = 24, DH = 18;
+    // The local alignment of every frame, explained as: a lens error fixed in the picture, plus each frame's own
+    // leftover misplacement, plus height times viewing direction.
+    struct Slides {
         struct Slide { int node, bin; double w, keep, dx, dy, fx, fy, u, v; };
-        std::vector<std::vector<Slide>> all(K);
+        struct Node { double w = 0, dx = 0, dy = 0, fx = 0, fy = 0, h = 0, den = 0; };
+        static constexpr int DW = 24, DH = 18;
+        int n = 0;
+        std::vector<std::vector<Slide>> all;                                // Per frame.
+        std::vector<double> lensX = std::vector<double>(DW * DH, 0), lensY = std::vector<double>(DW * DH, 0);
+        std::vector<std::array<double, 12>> pull;                           // Each frame's own leftover misplacement.
+        std::vector<Node> node[3];                                          // Even frames, odd frames, all of them.
+
+        static void own(const std::array<double, 12>& c, const Slide& s, double& x, double& y) {
+            const double t[6] = {1, s.u, s.v, s.u * s.u, s.u * s.v, s.v * s.v};
+            x = y = 0;
+            for (int i = 0; i < 6; i++) { x += c[i] * t[i]; y += c[6 + i] * t[i]; }
+        }
+        void heights(int half) {
+            auto& o = node[half];
+            o.assign(n, Node{});
+            auto each = [&](auto f) { for (int k = 0; k < (int)all.size(); k++) if (half == 2 || k % 2 == half) for (auto& s : all[k]) {
+                double x, y;
+                own(pull[k], s, x, y);
+                f(o[s.node], s, s.w * s.keep, s.fx - x - lensX[s.bin], s.fy - y - lensY[s.bin]);
+            } };
+            each([](Node& q, const Slide& s, double w, double fx, double fy) { q.w += w; q.dx += w * s.dx; q.dy += w * s.dy; q.fx += w * fx; q.fy += w * fy; });
+            for (auto& q : o) if (q.w > 0) { q.dx /= q.w; q.dy /= q.w; q.fx /= q.w; q.fy /= q.w; }
+            each([](Node& q, const Slide& s, double w, double fx, double fy) {
+                const double dx = s.dx - q.dx, dy = s.dy - q.dy;
+                q.h += w * (dx * (fx - q.fx) + dy * (fy - q.fy)); q.den += w * (dx * dx + dy * dy);
+            });
+            for (auto& q : o) q.h /= q.den + 0.05;
+        }
+    };
+
+    // Fits the lens error and each frame's misplacement. "used" lists the frames, one entry of the result for each.
+    Slides fitSlides(const std::vector<int>& used, const std::vector<Pose>& pose, const Mat& toPlane) const {
+        const int gw = CW / NODE + 2, gh = CH / NODE + 2, K = (int)used.size();
+        constexpr int DW = Slides::DW, DH = Slides::DH;
+        using Slide = typename Slides::Slide;
+        Slides o;
+        o.n = gw * gh;
+        o.all.resize(K);
+        o.pull.assign(K, std::array<double, 12>{});
         parallel(K, 16, [&](int k) {
             const Frame& f = frames[used[k]];
             const Pose& p = pose[used[k]];
@@ -2641,59 +2681,44 @@ struct Merger::Impl {
                 double X, Y;
                 apply(toPlane, x * NODE, y * NODE, X, Y);
                 const size_t q = (size_t)b * f.flow.w + a;
-                all[k].push_back({y * gw + x, std::clamp((int)(v / hh * DH), 0, DH - 1) * DW + std::clamp((int)(u / hw * DW), 0, DW - 1),
-                                  w, 1, (X - p.x) / p.z, (Y - p.y) / p.z, f.flow.x[q], f.flow.y[q], u / hw - 0.5, v / hh - 0.5});
+                o.all[k].push_back({y * gw + x, std::clamp((int)(v / hh * DH), 0, DH - 1) * DW + std::clamp((int)(u / hw * DW), 0, DW - 1),
+                                    w, 1, (X - p.x) / p.z, (Y - p.y) / p.z, f.flow.x[q], f.flow.y[q], u / hw - 0.5, v / hh - 0.5});
             }
         });
-        std::vector<double> lensX(DW * DH, 0), lensY(DW * DH, 0);
-        std::vector<std::array<double, 12>> pull(K, std::array<double, 12>{});     // Each frame's own leftover misplacement.
-        auto own = [](const std::array<double, 12>& c, const Slide& s, double& x, double& y) {
-            const double t[6] = {1, s.u, s.v, s.u * s.u, s.u * s.v, s.v * s.v};
-            x = y = 0;
-            for (int i = 0; i < 6; i++) { x += c[i] * t[i]; y += c[6 + i] * t[i]; }
-        };
-        struct Node { double w = 0, dx = 0, dy = 0, fx = 0, fy = 0, h = 0, den = 0; };
-        std::vector<Node> node[3];      // Even frames, odd frames, all of them.
-        auto heights = [&](int half) {
-            auto& o = node[half];
-            o.assign(n, Node{});
-            auto each = [&](auto f) { for (int k = 0; k < K; k++) if (half == 2 || k % 2 == half) for (auto& s : all[k]) {
-                double x, y;
-                own(pull[k], s, x, y);
-                f(o[s.node], s, s.w * s.keep, s.fx - x - lensX[s.bin], s.fy - y - lensY[s.bin]);
-            } };
-            each([](Node& q, const Slide& s, double w, double fx, double fy) { q.w += w; q.dx += w * s.dx; q.dy += w * s.dy; q.fx += w * fx; q.fy += w * fy; });
-            for (auto& q : o) if (q.w > 0) { q.dx /= q.w; q.dy /= q.w; q.fx /= q.w; q.fy /= q.w; }
-            each([](Node& q, const Slide& s, double w, double fx, double fy) {
-                const double dx = s.dx - q.dx, dy = s.dy - q.dy;
-                q.h += w * (dx * (fx - q.fx) + dy * (fy - q.fy)); q.den += w * (dx * dx + dy * dy);
-            });
-            for (auto& q : o) q.h /= q.den + 0.05;
-        };
         for (int round = 0; round < 8; round++) {
-            heights(2);
+            o.heights(2);
             std::vector<double> sx(DW * DH, 0), sy(DW * DH, 0), sw(DW * DH, 0.5);
             for (int k = 0; k < K; k++) {
                 std::vector<double> A(36, 0), bx(6, 0), by(6, 0);
-                for (auto& s : all[k]) {
-                    const Node& q = node[2][s.node];
+                for (Slide& s : o.all[k]) {
+                    const auto& q = o.node[2][s.node];
                     double x, y;
-                    own(pull[k], s, x, y);
+                    Slides::own(o.pull[k], s, x, y);
                     const double ex = s.fx - q.fx - q.h * (s.dx - q.dx), ey = s.fy - q.fy - q.h * (s.dy - q.dy);
-                    const double rx = ex - x - lensX[s.bin], ry = ey - y - lensY[s.bin];
+                    const double rx = ex - x - o.lensX[s.bin], ry = ey - y - o.lensY[s.bin];
                     s.keep = 1 / (1 + (rx * rx + ry * ry) / 0.25);
                     const double w = s.w * s.keep, t[6] = {1, s.u, s.v, s.u * s.u, s.u * s.v, s.v * s.v};
                     sx[s.bin] += w * (ex - x); sy[s.bin] += w * (ey - y); sw[s.bin] += w;
-                    for (int i = 0; i < 6; i++) { for (int j = 0; j < 6; j++) A[i * 6 + j] += w * t[i] * t[j]; bx[i] += w * t[i] * (ex - lensX[s.bin]); by[i] += w * t[i] * (ey - lensY[s.bin]); }
+                    for (int i = 0; i < 6; i++) { for (int j = 0; j < 6; j++) A[i * 6 + j] += w * t[i] * t[j]; bx[i] += w * t[i] * (ex - o.lensX[s.bin]); by[i] += w * t[i] * (ey - o.lensY[s.bin]); }
                 }
                 if (used[k] == ref) continue;
                 for (int i = 0; i < 6; i++) A[i * 7] += 0.5;
                 auto A2 = A;
-                if (solve(A, bx, 6) && solve(A2, by, 6)) for (int i = 0; i < 6; i++) { pull[k][i] = bx[i]; pull[k][6 + i] = by[i]; }
+                if (solve(A, bx, 6) && solve(A2, by, 6)) for (int i = 0; i < 6; i++) { o.pull[k][i] = bx[i]; o.pull[k][6 + i] = by[i]; }
             }
-            for (size_t i = 0; i < sx.size(); i++) { lensX[i] = sx[i] / sw[i]; lensY[i] = sy[i] / sw[i]; }
+            for (size_t i = 0; i < sx.size(); i++) { o.lensX[i] = sx[i] / sw[i]; o.lensY[i] = sy[i] / sw[i]; }
         }
-        heights(0); heights(1); heights(2);
+        return o;
+    }
+
+    Img broadShape(const std::vector<int>& used, const std::vector<Pose>& pose, const Mat& toPlane) const {
+        const int gw = CW / NODE + 2, gh = CH / NODE + 2, n = gw * gh;
+        constexpr int DW = Slides::DW, DH = Slides::DH;
+        Slides fit = fitSlides(used, pose, toPlane);
+        fit.heights(0); fit.heights(1); fit.heights(2);
+        const auto& node = fit.node;
+        const auto& lensX = fit.lensX;
+        const auto& lensY = fit.lensY;
         // Spread each spot's height over its neighbours by how well it was seen, falling back to flat.
         auto spread = [&](int half) {
             Img a(gw, gh), w(gw, gh);
@@ -2741,6 +2766,262 @@ struct Merger::Impl {
         Img g(CW / 2, CH / 2);
         parallel(g.h, 64, [&](int y) { for (int x = 0; x < g.w; x++) g.at(x, y) = o.bilinear((2 * x + 0.5f) / NODE, (2 * y + 0.5f) / NODE); });
         return box(box(g, 5), 5);
+    }
+
+    // ---- Shape from the shots' angles ----
+
+    // A raised spot lies a little differently in pictures taken from different places, in any light. So every spot tries
+    // a range of heights and keeps the one at which the shots agree best. Then one surface is fitted through these,
+    // trusting each spot as far as its match deserves. Returns heights in canvas half pixels, positive towards the camera,
+    // or nothing with fewer than 3 positions.
+    Img angleShape(const std::atomic<bool>& stop) const {
+        std::vector<int> used, photos;
+        for (int i = 0; i < (int)frames.size(); i++) if (frames[i].used) {
+            used.push_back(i);
+            if (frames[i].sharpest) photos.push_back(i);
+        }
+        if (photos.size() < 3) return Img();
+        Mat toCanvas;
+        const auto pose = poses(used, toCanvas);
+        const Mat toPlane = inverse(toCanvas);
+        Img start, unused;     // Rough heights on the alignment grid, where the search begins.
+        parallax(used, pose, toPlane, start, unused);
+        const Slides fit = fitSlides(photos, pose, toPlane);
+        constexpr int DW = Slides::DW, DH = Slides::DH;
+        Img lensX(DW, DH), lensY(DW, DH);
+        for (int i = 0; i < DW * DH; i++) { lensX.d[i] = (float)fit.lensX[i]; lensY.d[i] = (float)fit.lensY[i]; }
+        const int K = (int)photos.size();
+        std::vector<Img> detail(K);
+        parallel(K, 8, [&](int k) { detail[k] = contrast(halfLuma(*frames[photos[k]].raw)); });
+
+        // The search, tile by tile. What it finds is collected at half the canvas's size, with how much to believe it.
+        constexpr int STEPS = 12, R = 6, T = 256, RIM = 48;
+        const int W = CW / 2, H = CH / 2;
+        Img data(W, H), trust(W, H), covered(W, H);
+        const Pose& home = pose[ref];
+        parallel((CW + T - 1) / T * ((CH + T - 1) / T), 16, [&](int t) {
+            if (stop) return;
+            const int tx = (CW + T - 1) / T, x0 = (t % tx) * T, y0 = (t / tx) * T;
+            const int ax = std::max(0, x0 - R), ay = std::max(0, y0 - R), bx = std::min(CW, x0 + T + R), by = std::min(CH, y0 + T + R);
+            const int w = bx - ax, h = by - ay, n = w * h;
+            // For each shot: where each spot of the tile lies in it at the starting height, and how that moves with height.
+            struct Where { int k; std::vector<float> u, v, du, dv; std::vector<uint8_t> in; };
+            std::vector<Where> at;
+            for (int k = 0; k < K; k++) {
+                const Frame& f = frames[photos[k]];
+                const Pose& p = pose[photos[k]];
+                if (!f.covers((float)ax, (float)ay, (float)bx, (float)by)) continue;
+                Where q{k, std::vector<float>(n), std::vector<float>(n), std::vector<float>(n), std::vector<float>(n), std::vector<uint8_t>(n, 0)};
+                bool any = false;
+                for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                    const double px = ax + x, py = ay + y;
+                    double X, Y;
+                    apply(toPlane, px, py, X, Y);
+                    const double dx = (X - p.x) / p.z - (X - home.x) / home.z, dy = (Y - p.y) / p.z - (Y - home.y) / home.z;
+                    const double z = start.bilinear((float)(px / NODE), (float)(py / NODE));
+                    double a, b;
+                    if (!apply(f.H, px + z * dx, py + z * dy, a, b)) continue;
+                    f.bend->toRaw(a, b);
+                    // The lens error and the shot's own misplacement at this place in the picture.
+                    typename Slides::Slide here{};
+                    here.u = a / hw - 0.5; here.v = b / hh - 0.5;
+                    double ox, oy;
+                    Slides::own(fit.pull[k], here, ox, oy);
+                    ox += lensX.bilinear((float)(a / hw * DW - 0.5), (float)(b / hh * DH - 0.5));
+                    oy += lensY.bilinear((float)(a / hw * DW - 0.5), (float)(b / hh * DH - 0.5));
+                    double a1, b1;
+                    if (!apply(f.H, px + ox + z * dx, py + oy + z * dy, a, b) || !apply(f.H, px + ox + (z + 1) * dx, py + oy + (z + 1) * dy, a1, b1)) continue;
+                    f.bend->toRaw(a, b);
+                    f.bend->toRaw(a1, b1);
+                    if (a < RIM || b < RIM || a >= hw - RIM || b >= hh - RIM) continue;    // The lens error is wildest at the rim.
+                    const size_t m = (size_t)y * w + x;
+                    q.u[m] = (float)a; q.v[m] = (float)b; q.du[m] = (float)(a1 - a); q.dv[m] = (float)(b1 - b); q.in[m] = 1;
+                    any = true;
+                }
+                if (any) at.push_back(std::move(q));
+            }
+            if (at.size() < 2) return;
+            std::vector<float> sum(n), sq(n), num(n), den(n), tmp(n), best(n, -2), below(n, -2), above(n, -2), last(n, -2), pick(n, 0);
+            std::vector<uint8_t> count(n, 0), fresh(n, 0);
+            std::vector<double> column(w);
+            auto spread = [&](std::vector<float>& a) {      // Sums over a square around each spot.
+                for (int y = 0; y < h; y++) {
+                    const float* r = &a[(size_t)y * w];
+                    double s = 0;
+                    for (int x = 0; x <= std::min(R, w - 1); x++) s += r[x];
+                    for (int x = 0; x < w; x++) {
+                        tmp[(size_t)y * w + x] = (float)s;
+                        if (x + R + 1 < w) s += r[x + R + 1];
+                        if (x - R >= 0) s -= r[x - R];
+                    }
+                }
+                std::fill(column.begin(), column.end(), 0);
+                for (int y = 0; y <= std::min(R, h - 1); y++) for (int x = 0; x < w; x++) column[x] += tmp[(size_t)y * w + x];
+                for (int y = 0; y < h; y++) {
+                    for (int x = 0; x < w; x++) a[(size_t)y * w + x] = (float)column[x];
+                    if (y + R + 1 < h) for (int x = 0; x < w; x++) column[x] += tmp[(size_t)(y + R + 1) * w + x];
+                    if (y - R >= 0) for (int x = 0; x < w; x++) column[x] -= tmp[(size_t)(y - R) * w + x];
+                }
+            };
+            for (const Where& q : at) for (int m = 0; m < n; m++) count[m] += q.in[m];
+            for (int step = -STEPS; step <= STEPS; step++) {
+                std::fill(sum.begin(), sum.end(), 0.f);
+                std::fill(sq.begin(), sq.end(), 0.f);
+                for (const Where& q : at) {
+                    const Img& picture = detail[q.k];
+                    for (int m = 0; m < n; m++) if (q.in[m]) {
+                        const float a = picture.bilinear(q.u[m] + step * q.du[m], q.v[m] + step * q.dv[m]);
+                        sum[m] += a; sq[m] += a * a;
+                    }
+                }
+                // How alike the shots are: the average product of every two of them.
+                for (int m = 0; m < n; m++) {
+                    num[m] = count[m] >= 2 ? sum[m] * sum[m] - sq[m] : 0;
+                    den[m] = count[m] >= 2 ? (count[m] - 1) * sq[m] : 0;
+                }
+                spread(num);
+                spread(den);
+                for (int m = 0; m < n; m++) {
+                    const float c = num[m] / (den[m] + 1e-3f);
+                    if (fresh[m]) above[m] = c;
+                    fresh[m] = 0;
+                    if (c > best[m]) { best[m] = c; below[m] = last[m]; above[m] = -2; pick[m] = (float)step; fresh[m] = 1; }
+                    last[m] = c;
+                }
+            }
+            for (int y = y0; y < std::min(2 * H, y0 + T); y++) for (int x = x0; x < std::min(2 * W, x0 + T); x++) {
+                const int m = (y - ay) * w + (x - ax);
+                if (count[m] < 2) continue;
+                covered.at(x / 2, y / 2) = 1;
+                if (best[m] < 0.35f) continue;
+                float off = 0, bend = 0;
+                if (below[m] > -1.5f && above[m] > -1.5f) {
+                    bend = 2 * best[m] - below[m] - above[m];
+                    if (bend > 1e-6f) off = std::clamp(0.5f * (above[m] - below[m]) / bend, -0.5f, 0.5f);
+                }
+                // A clear peak where the shots agree well is worth much, a flat or doubtful one little.
+                const float doubt = std::max(0.01f, 1 - best[m]) / (std::max(bend, 1e-4f) * (count[m] - 1));
+                const float k = 1 / (doubt + 1);
+                data.at(x / 2, y / 2) += k * (pick[m] + off + start.bilinear(x / (float)NODE, y / (float)NODE));
+                trust.at(x / 2, y / 2) += k;
+            }
+        });
+        detail.clear();
+        if (stop) return Img();
+        for (size_t i = 0; i < data.d.size(); i++) {
+            if (trust.d[i] > 0) data.d[i] /= trust.d[i];
+            trust.d[i] /= 4;
+        }
+        return fitShape(data, trust, covered);
+    }
+
+    // The surface through the heights found: stray values are dropped, the camera's tilt and anything broad is taken out,
+    // and spots that nothing is known about lie flat.
+    Img fitShape(const Img& data, const Img& trust, const Img& covered) const {
+        const int W = data.w, H = data.h;
+        Img middle(W, H);
+        parallel(H, 16, [&](int y) {
+            for (int x = 0; x < W; x++) {
+                float v[25];
+                int k = 0;
+                for (int j = std::max(0, y - 2); j <= std::min(H - 1, y + 2); j++)
+                    for (int i = std::max(0, x - 2); i <= std::min(W - 1, x + 2); i++) if (trust.at(i, j) > 0) v[k++] = data.at(i, j);
+                if (!k) continue;
+                std::nth_element(v, v + k / 2, v + k);
+                middle.at(x, y) = v[k / 2];
+            }
+        });
+        Img weight(W, H);
+        for (size_t i = 0; i < weight.d.size(); i++) {
+            const float e = (data.d[i] - middle.d[i]) / 1.5f;
+            weight.d[i] = trust.d[i] / (1 + e * e * e * e);
+        }
+        std::vector<double> c(3, 0);
+        for (int pass = 0; pass < 6; pass++) {
+            std::vector<double> a(9, 0), b(3, 0);
+            for (int y = 0; y < H; y += 2) for (int x = 0; x < W; x += 2) {
+                if (weight.at(x, y) <= 0) continue;
+                const double t[3] = {1, (double)x / W, (double)y / H}, e = middle.at(x, y) - c[0] - c[1] * t[1] - c[2] * t[2];
+                const double k = weight.at(x, y) / (1 + (pass ? e * e / 4 : 0));
+                for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) a[i * 3 + j] += k * t[i] * t[j]; b[i] += k * t[i] * middle.at(x, y); }
+            }
+            for (int i = 0; i < 3; i++) a[i * 4] += 1e-9;
+            if (!solve(a, b, 3)) break;
+            c = b;
+        }
+        constexpr float FLAT = 0.004f;      // A weak pull towards flat, which only counts where little else does.
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            const float level = middle.at(x, y) - (float)(c[0] + c[1] * x / W + c[2] * y / H);
+            middle.at(x, y) = level * weight.at(x, y) / (weight.at(x, y) + FLAT);
+            weight.at(x, y) += FLAT;
+        }
+        Img o = surfaceThrough(middle, weight);
+        for (int pass = 0; pass < 2; pass++) {
+            Img again = weight;
+            for (size_t i = 0; i < again.d.size(); i++) { const float e = middle.d[i] - o.d[i]; again.d[i] /= 1 + e * e; }
+            o = surfaceThrough(middle, again);
+        }
+        // What is left over broad areas cannot be told from lens error.
+        Img sum(W, H), seenShare = covered;
+        for (size_t i = 0; i < o.d.size(); i++) sum.d[i] = covered.d[i] * o.d[i];
+        constexpr int REACH = 80;
+        sum = box(box(sum, REACH), REACH);
+        seenShare = box(box(seenShare, REACH), REACH);
+        // Where only one shot looked, or none, nothing was measured: that fades to flat.
+        const Img inside = box(covered, 10);
+        for (size_t i = 0; i < o.d.size(); i++)
+            o.d[i] = (o.d[i] - sum.d[i] / (seenShare.d[i] + 1e-6f)) * std::clamp(3 * inside.d[i] - 2, 0.f, 1.f);
+        Img full(CW, CH);
+        parallel(CH, 64, [&](int y) { for (int x = 0; x < CW; x++) full.at(x, y) = o.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f); });
+        return full;
+    }
+
+    // A smooth surface close to the data, closer where it weighs more. Coarse sizes first, so that holes fill in.
+    static Img surfaceThrough(const Img& data, const Img& weight) {
+        std::vector<Img> d{data}, p{weight};
+        for (float& v : p[0].d) v *= 0.5f;
+        while (std::min(d.back().w, d.back().h) > 24) {
+            const Img &a = d.back(), &k = p.back();
+            Img nd(a.w / 2, a.h / 2), np(a.w / 2, a.h / 2);
+            for (int y = 0; y < nd.h; y++) for (int x = 0; x < nd.w; x++) {
+                float s = 0, ws = 0;
+                for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) { const float v = k.at(2 * x + i, 2 * y + j); s += v * a.at(2 * x + i, 2 * y + j); ws += v; }
+                nd.at(x, y) = ws > 0 ? s / ws : 0;
+                np.at(x, y) = ws;
+            }
+            d.push_back(std::move(nd));
+            p.push_back(std::move(np));
+        }
+        Img o;
+        for (int level = (int)d.size() - 1; level >= 0; level--) {
+            const int w = d[level].w, h = d[level].h;
+            const bool top = level == (int)d.size() - 1;
+            Img n = d[level];
+            if (!top) for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) n.at(x, y) = o.at(std::min(x / 2, o.w - 1), std::min(y / 2, o.h - 1));
+            o = std::move(n);
+            const int rows = 64, blocks = (h + rows - 1) / rows;
+            for (int it = 0; it < (top ? 200 : 12); it++) for (int odd = 0; odd < 2; odd++) parallel(blocks, 16, [&](int b) {
+                for (int y = b * rows; y < std::min(h, (b + 1) * rows); y++) for (int x = (y + odd) & 1; x < w; x += 2) {
+                    float sum = 0, count = 0;
+                    if (x > 0) { sum += o.at(x - 1, y); count++; }
+                    if (x < w - 1) { sum += o.at(x + 1, y); count++; }
+                    if (y > 0) { sum += o.at(x, y - 1); count++; }
+                    if (y < h - 1) { sum += o.at(x, y + 1); count++; }
+                    const float k = p[level].at(x, y) + 1e-6f;
+                    o.at(x, y) = (sum + k * d[level].at(x, y)) / (count + k);
+                }
+            });
+        }
+        return o;
+    }
+
+    // Where the room drowns the flash, light cannot show the shape. The shots' angles still can.
+    void shapeFromAngles(const std::atomic<bool>& stop) {
+        const Img shape = angleShape(stop);
+        if (shape.d.size() != relief.d.size()) return;
+        const float t = flashTrust;
+        for (size_t i = 0; i < relief.d.size(); i++) relief.d[i] = t * relief.d[i] + (1 - t) * shape.d[i];
+        stats.shapeFromAngles = 1 - t;
     }
 
     // Glare must not end up in the color. Photos lose their vote where the measured light says they glare, and what is
@@ -3451,6 +3732,11 @@ std::string Merger::prepare(const std::vector<Shot>& shots, const Lens& lens, co
     progress = 480;
     if (!m.sources.empty()) m.measureFromSweep();
     if (cancelled) return "Stopped";
+    if (newMethod && m.flashTrust < 1) {
+        progress = 485;
+        m.shapeFromAngles(cancelled);
+        if (cancelled) return "Stopped";
+    }
     // A patchy shine map made from too little flash looks worse than one even value.
     if (m.flashTrust < 1) {
         const float typical = (float)m.stats.roughness;

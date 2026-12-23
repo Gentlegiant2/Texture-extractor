@@ -41,16 +41,23 @@ Java_com_gentlegiant2_textureextractor_NativeAi_add(JNIEnv* env, jobject, jlong 
 
 // Returns the height range in map pixels, or a negative number if it did not work.
 extern "C" JNIEXPORT jdouble JNICALL
-Java_com_gentlegiant2_textureextractor_NativeAi_finish(JNIEnv* env, jobject, jlong h, jobject normals, jobject height, jdouble leastRange) {
+Java_com_gentlegiant2_textureextractor_NativeAi_finish(JNIEnv* env, jobject, jlong h, jobject normals, jobject height, jdouble leastRange,
+                                                        jobject measured, jdouble measuredRange, jfloat angles) {
     AndroidBitmapInfo info{};
     void* data = nullptr;
     if (AndroidBitmap_getInfo(env, normals, &info) != 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return -1;
     auto* z = static_cast<uint16_t*>(env->GetDirectBufferAddress(height));
     if (!z || env->GetDirectBufferCapacity(height) < (jlong)info.width * info.height * 2) return -1;
+    const uint16_t* under = nullptr;    // The engine's height map, if it has a measured shape to offer.
+    if (measured) {
+        under = static_cast<const uint16_t*>(env->GetDirectBufferAddress(measured));
+        if (!under || env->GetDirectBufferCapacity(measured) < (jlong)info.width * info.height * 2) return -1;
+    }
     if (AndroidBitmap_lockPixels(env, normals, &data) != 0) return -1;
     double range = -1;
     try {
-        range = ai(h)->finish((int)info.width, (int)info.height, static_cast<uint8_t*>(data), info.stride, z, leastRange);
+        range = ai(h)->finish((int)info.width, (int)info.height, static_cast<uint8_t*>(data), info.stride, z, leastRange,
+                              under, measuredRange, angles);
     } catch (const std::exception&) {}
     AndroidBitmap_unlockPixels(env, normals);
     return range;

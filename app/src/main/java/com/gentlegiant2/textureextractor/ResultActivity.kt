@@ -260,12 +260,17 @@ class ResultActivity : Activity() {
         if (!r.guessed) lines += if (r.roughnessMeasured < 0.005) "Shine: ${shine(r)}, one value for the whole surface"
             else "Shine: %s, measured on %.0f%% of the area and estimated elsewhere".format(shine(r), r.roughnessMeasured * 100)
         if (r.roomLight > 0.55) lines += "Room light was %.0f%% of the light, so ".format(r.roomLight * 100) +
-            (if (r.newMethod && r.roomLight >= 0.75) "shine is one value and fine relief is left flat. " else "shine and fine relief are evened out. ") +
-            "Dim it or scan lower for more"
+            (when {
+                r.fromAngles >= 0.99 -> "shine is one value and the shape is measured from the angles of your shots. "
+                r.fromAngles > 0 -> "shine is evened out and the shape is partly measured from the angles of your shots. "
+                else -> "shine and fine relief are evened out. "
+            }) +
+            "Dim it or scan lower for shine and finer detail"
         if (r.sweepUsed > 0) lines += "Shine sweep: ${r.sweepUsed} frames used"
         lines += "Measured with the ${if (r.newMethod) "new" else "old"} method"
         // AI normals
-        if (t.ai) lines += "The normal and height maps shown are an AI guess from the color picture, not measured (DeepBump by Hugo Tini)"
+        if (t.ai) lines += (if (r.fromAngles > 0) "In the normal and height maps shown, the shape is measured and the fine detail is an AI guess from the color picture"
+            else "The normal and height maps shown are an AI guess from the color picture, not measured") + " (DeepBump by Hugo Tini)"
         Sheet(this).title("Details").text(lines.joinToString("\n")).show()
     }
 

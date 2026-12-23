@@ -48,7 +48,8 @@ jobs:
           python3 test/drive.py
       - name: App log
         if: always()
-        run: adb logcat -d | grep -E "AndroidRuntime|textureextractor|3D view|libc *: Fatal" | grep -v ActivityTaskManager | tail -60 || true
+        run: |
+          adb logcat -d | grep -E "AndroidRuntime|textureextractor|3D view|libc *: Fatal" | grep -v ActivityTaskManager | tail -60 || true
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: screens, path: shots/, retention-days: 3 }

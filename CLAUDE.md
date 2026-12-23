@@ -236,10 +236,12 @@ shape up to stay clear of it. Seamless On/Off, at the top of Material, is the sa
 
 ## UV editor (UvMap.kt, UvView.kt)
 The 3D menu's UV tab shows the texture with the outlines of the shape's parts (`Models.parts`: six cube faces, the vase's
-outside, inside and base, one each for sphere and plane). A part is moved, resized and turned as a whole, never single
-points (the owner doesn't want that). `Place` per part, kept per scan in `uv.json`; offsets are in scan widths, so they
-survive Seamless on/off. `UvMap.matrix` gives the one transform that both the vertex shader and the editor use. The mesh is
-drawn part by part (`Mesh.ends`), and `uLean` turns the normal map with a turned part. Preview only: exports don't use it.
+outside, inside and base, one each for sphere and plane). A part is moved, resized and turned as a whole, and its corners
+(or a side, both of its corners) can be dragged anywhere (the owner asked for this). `Place` per part, kept per scan in
+`uv.json`; offsets are in scan widths, so they survive Seamless on/off, and `warp` is each corner's drag as parts of the
+outline's own width and height. `UvMap.matrix` gives the one bilinear transform that both the vertex shader and the editor
+use. The mesh is drawn part by part (`Mesh.ends`), and the shader turns and stretches the normal map and relief with the
+texture (`vLean`). Preview only: exports don't use it.
 `UvMap` is plain Kotlin and testable off the phone.
 
 ## Color settings (ColorLook.kt, color.h)

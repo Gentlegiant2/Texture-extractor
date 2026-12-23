@@ -39,6 +39,7 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.math.tan
 
 /** Shows a scan's color, normal, height and roughness maps on 3D shapes. */
@@ -388,7 +389,7 @@ class ModelActivity : Activity() {
         addView(uv, LinearLayout.LayoutParams(MATCH_PARENT, dp(230)).apply { topMargin = dp(10) })
         addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(label("Drag to move · pinch or twist with two", 12f, Ui.DIM), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(label("Drag points or the part · two fingers size and turn", 12f, Ui.DIM), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(pill("Reset", Ui.RAISED, Ui.TEXT, 36, 18, 13f) {
                 layouts = layouts.mapIndexed { i, was -> if (i != shape) was else was.mapIndexed { k, place ->
                     if (uv.chosen < 0 || uv.chosen == k) Place() else place
@@ -903,7 +904,7 @@ class ModelActivity : Activity() {
             // A seamless tile is wider than the scan, and takes that much more room, so the surface keeps its size.
             val size = zoom.toDouble()
             val copies = 1 / (size * span)    // Across a side of the cube.
-            val across = copies / Models.SPAN
+            val across = UvMap.across(size, span)
             glUniformMatrix4fv(at("uViewProjection"), 1, false, both, 0)
             glUniformMatrix3fv(at("uTurn"), 1, false, turned, 0)
             glUniform3fv(at("uLight"), 1, light, 0)
@@ -927,6 +928,10 @@ class ModelActivity : Activity() {
             glUniform1i(at("uNormal"), 1)
             glUniform1i(at("uHeight"), 2)
             glUniform1i(at("uRough"), 3)
+            glUniform1f(at("uAcross"), across.toFloat())
+            glUniform1f(at("uAspect"), shapeAspect.toFloat())
+            // Relief shrinks together with the picture.
+            glUniform1f(at("uLift"), (liftPerWidth / across).toFloat() * depth)
             glBindVertexArray(array)
             // Each part has its own place on the texture, so they are drawn one by one.
             val places = layouts.getOrNull(shape)
@@ -937,13 +942,9 @@ class ModelActivity : Activity() {
                 val m = UvMap.matrix(shape, part, place, size, span, shapeAspect, tiled)
                 glUniformMatrix3fv(at("uPlace"), 1, false, floatArrayOf(m[0].toFloat(), m[3].toFloat(), 0f,
                     m[1].toFloat(), m[4].toFloat(), 0f, m[2].toFloat(), m[5].toFloat(), 1f), 0)
-                val c = cos(place.turn * PI / 180).toFloat()
-                val s = sin(place.turn * PI / 180).toFloat()
-                glUniformMatrix2fv(at("uLean"), 1, false, floatArrayOf(c, -s, s, c), 0)
-                // Relief shrinks together with the picture.
-                glUniform1f(at("uLift"), (liftPerWidth / across / place.size).toFloat() * depth)
+                glUniform2f(at("uCross"), m[6].toFloat(), m[7].toFloat())
                 // The mesh follows a blurrier copy of the heights the more of them lie across it.
-                glUniform1f(at("uBlur"), max(0f, (if (shape == PLANE) 0.5f else 2f) + log2((copies * place.size).toFloat())))
+                glUniform1f(at("uBlur"), max(0f, (if (shape == PLANE) 0.5f else 2f) + log2(max(0.001, copies * sqrt(place.area())).toFloat())))
                 glDrawElements(GL_TRIANGLES, to - from, GL_UNSIGNED_INT, from * 4)
                 from = to
             }

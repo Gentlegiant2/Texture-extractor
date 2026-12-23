@@ -24,7 +24,8 @@ import kotlin.math.min
 
 /**
  * The UV editor: the texture, repeating as it does on the shape, with the outlines of the shape's parts on it. One
- * finger moves the chosen part, two fingers also resize and turn it, and a tap chooses one.
+ * finger moves the chosen part, or the corner or side it starts on. Two fingers also resize and turn the part, and a tap
+ * chooses one.
  */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 class UvView(context: Context, private val picked: (Int) -> Unit, private val moved: (List<Place>) -> Unit) : View(context) {
@@ -102,8 +103,38 @@ class UvView(context: Context, private val picked: (Int) -> Unit, private val mo
         val w = parts[i].width
         val h = parts[i].height
         return arrayOf(0.0 to 0.0, w to 0.0, w to h, 0.0 to h).map { (a, b) ->
-            doubleArrayOf(m[0] * a + m[1] * b + m[2], (m[3] * a + m[4] * b + m[5]) / aspect)
+            doubleArrayOf(m[0] * a + m[1] * b + m[2] + m[6] * a * b, (m[3] * a + m[4] * b + m[5] + m[7] * a * b) / aspect)
         }.toTypedArray()
+    }
+
+    /** The points that can be dragged: each corner by itself, then each side with both of its corners. */
+    private val handles = listOf(listOf(0), listOf(1), listOf(2), listOf(3), listOf(0, 1), listOf(1, 2), listOf(2, 3), listOf(3, 0))
+
+    /** Where a handle is on the screen. */
+    private fun spot(c: Array<DoubleArray>, handle: List<Int>) =
+        sx(handle.sumOf { c[it][0] } / handle.size) to sy(handle.sumOf { c[it][1] } / handle.size)
+
+    /** The part and handle under a finger, if any. Corners win over sides. */
+    private fun grab(x: Float, y: Float): Pair<Int, List<Int>>? {
+        var best: Pair<Int, List<Int>>? = null
+        var near = dp(24).toFloat()
+        for (i in editing()) {
+            val c = corners(i)
+            for (handle in handles) {
+                val at = spot(c, handle)
+                val far = hypot(at.first - x, at.second - y) + if (handle.size > 1) dp(6) else 0
+                if (far < near) { near = far; best = i to handle }
+            }
+        }
+        return best
+    }
+
+    /** A movement on the texture, as parts of a part's width and height before it was turned. */
+    private fun within(i: Int, p: Place, dx: Double, dy: Double): Pair<Double, Double> {
+        val m = UvMap.matrix(shape, parts[i], p.copy(warp = Place.FLAT), zoom, span, aspect, tiled)
+        fun along(u: Double, v: Double) = (dx * u + dy * v) / (u * u + v * v)
+        return along(m[0] * parts[i].width, m[3] * parts[i].width / aspect) to
+            along(m[1] * parts[i].height, m[4] * parts[i].height / aspect)
     }
 
     private fun editing() = if (chosen < 0) parts.indices.toList() else listOf(chosen.coerceAtMost(parts.size - 1))
@@ -165,20 +196,30 @@ class UvView(context: Context, private val picked: (Int) -> Unit, private val mo
             val to = top(0.6)
             canvas.drawLine(sx(from.first), sy(from.second), sx(to.first), sy(to.second), line)
             if (chosen >= 0 && parts.size > 1)
-                canvas.drawText(parts[i].name, sx((c[0][0] + c[2][0]) / 2), sy((c[0][1] + c[2][1]) / 2) + dp(5), name)
+                canvas.drawText(parts[i].name, sx(c.sumOf { it[0] } / 4), sy(c.sumOf { it[1] } / 4) + dp(5), name)
+            line.style = Paint.Style.FILL
+            for (handle in handles) {
+                val at = spot(c, handle)
+                val held = grabbed?.let { it.first == i && it.second == handle } == true
+                val r = dp(if (held) 10 else if (handle.size == 1) 7 else 5).toFloat()
+                line.color = 0xff000000.toInt()
+                canvas.drawCircle(at.first, at.second, r + dp(1.5f), line)
+                line.color = if (held) Ui.TEXT else Ui.ACCENT
+                canvas.drawCircle(at.first, at.second, r, line)
+            }
         }
     }
 
-    /** Whether a touch is inside a part's outline, which may be turned. */
+    /** Whether a touch is inside a part's outline, whatever its shape. */
     private fun inside(i: Int, x: Double, y: Double): Boolean {
         val c = corners(i)
-        fun along(p: DoubleArray, q: DoubleArray): Boolean {
-            val dx = q[0] - p[0]
-            val dy = q[1] - p[1]
-            val t = ((x - p[0]) * dx + (y - p[1]) * dy) / (dx * dx + dy * dy)
-            return t in 0.0..1.0
+        var odd = false
+        for (n in 0..3) {
+            val p = c[n]
+            val q = c[(n + 1) % 4]
+            if ((p[1] > y) != (q[1] > y) && x < p[0] + (y - p[1]) / (q[1] - p[1]) * (q[0] - p[0])) odd = !odd
         }
-        return along(c[0], c[1]) && along(c[0], c[3])
+        return odd
     }
 
     /** Where everything was when the fingers last changed. Moves are measured from there. */
@@ -190,6 +231,8 @@ class UvView(context: Context, private val picked: (Int) -> Unit, private val mo
     private var angle = 0f
     private var twisted = 0f
     private var tapping = false
+    /** The corner or side being dragged, and the part it belongs to. */
+    private var grabbed: Pair<Int, List<Int>>? = null
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -208,6 +251,9 @@ class UvView(context: Context, private val picked: (Int) -> Unit, private val mo
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
                 tapping = e.actionMasked == MotionEvent.ACTION_DOWN
                 start = places
+                // A second finger lets go of the point: two fingers work on the whole part.
+                grabbed = if (e.actionMasked == MotionEvent.ACTION_DOWN) grab(e.x, e.y) else null
+                invalidate()
                 fingers = down.size
                 fromX = mx
                 fromY = my
@@ -233,18 +279,27 @@ class UvView(context: Context, private val picked: (Int) -> Unit, private val mo
                 val dx = (mx - fromX) / k * span
                 val dy = -(my - fromY) / k * span
                 val which = editing()
-                places = base.mapIndexed { i, p ->
-                    if (i !in which) p else Place(
-                        (p.x + dx).coerceIn(-50.0, 50.0), (p.y + dy).coerceIn(-50.0, 50.0),
-                        (p.size * grow).coerceIn(Place.SMALLEST, Place.BIGGEST),
-                        if (turn == 0f) p.turn else Place.snap(p.turn + turn))
+                val point = grabbed
+                places = if (point != null) {
+                    // The point moves as far as the finger does. With All chosen, every part's does the same.
+                    val (i, handle) = point
+                    val by = within(i, base[i], (mx - fromX) / k, -(my - fromY) / k)
+                    base.mapIndexed { n, p -> if (n in which) p.dragged(handle, by.first, by.second) else p }
+                } else base.mapIndexed { i, p ->
+                    if (i !in which) p else p.copy(
+                        x = (p.x + dx).coerceIn(-50.0, 50.0), y = (p.y + dy).coerceIn(-50.0, 50.0),
+                        size = (p.size * grow).coerceIn(Place.SMALLEST, Place.BIGGEST),
+                        turn = if (turn == 0f) p.turn else Place.snap(p.turn + turn))
                 }
                 moved(places)
                 invalidate()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 start = null
-                if (tapping && e.actionMasked == MotionEvent.ACTION_UP) {
+                val held = grabbed
+                grabbed = null
+                invalidate()
+                if (tapping && held == null && e.actionMasked == MotionEvent.ACTION_UP) {
                     val x = ox + (e.x - width / 2) / k
                     val y = oy - (e.y - height / 2) / k
                     val under = parts.indices.filter { inside(it, x, y) }
@@ -274,7 +329,8 @@ object UvFile {
             List(Models.parts(shape, 1.0).size) { i ->
                 val a = saved?.optJSONArray(i)
                 if (a == null) Place() else Place(a.optDouble(0, 0.0), a.optDouble(1, 0.0),
-                    a.optDouble(2, 1.0).coerceIn(Place.SMALLEST, Place.BIGGEST), a.optDouble(3, 0.0))
+                    a.optDouble(2, 1.0).coerceIn(Place.SMALLEST, Place.BIGGEST), a.optDouble(3, 0.0),
+                    List(8) { n -> a.optDouble(4 + n, 0.0).coerceIn(-Place.FARTHEST, Place.FARTHEST) })
             }
         }
     }
@@ -285,7 +341,7 @@ object UvFile {
             val o = JSONObject()
             for ((shape, places) in layouts.withIndex()) {
                 if (places.all { it == Place() }) continue
-                o.put(Models.NAMES[shape], JSONArray(places.map { JSONArray(listOf(it.x, it.y, it.size, it.turn)) }))
+                o.put(Models.NAMES[shape], JSONArray(places.map { JSONArray(listOf(it.x, it.y, it.size, it.turn) + it.warp) }))
             }
             if (o.length() == 0) file.delete() else file.writeText(o.toString())
         } catch (_: Exception) { } // A full disk only loses the layout.

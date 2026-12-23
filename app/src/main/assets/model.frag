@@ -4,6 +4,7 @@ in vec3 vPosition;
 in vec3 vNormal;
 in vec4 vTangent;
 in vec2 vUv;
+in mat2 vLean;
 in float vBare;
 uniform sampler2D uColor;
 uniform sampler2D uNormal;
@@ -19,7 +20,6 @@ uniform highp sampler2D uEnv;
 uniform mat3 uEnvTurn;     // From the world's directions to the picture's
 uniform vec3 uSH[9];       // Matte light from all around
 uniform bool uTiled;       // The maps repeat as they are
-uniform mat2 uLean;        // Turns the normal map's lean along with a turned texture
 uniform mat3 uTune;        // The color settings picked by hand (ColorLook.kt): uTune * color + uTuneAdd
 uniform vec3 uTuneAdd;
 uniform float uSharp;
@@ -79,7 +79,7 @@ void main() {
     vec3 map = textureGrad(uNormal, uv, dx, dy).xyz * 2.0 - 1.0;
     // Mirrored repeats lean the other way.
     if (!uTiled) map.xy *= 1.0 - 2.0 * step(1.0, mod(vUv, 2.0));
-    map.xy = uLean * map.xy * uDepth;
+    map.xy = clamp(vLean * map.xy, -3.0, 3.0) * uDepth;
     if (bare) map = vec3(0.0, 0.0, 1.0);
     float measured = bare ? 0.8 : textureGrad(uRough, uv, dx, dy).r;
     float rough = clamp(uShine > 0.0 ? measured * (1.0 - 0.75 * uShine) : mix(measured, 1.0, -uShine), 0.06, 1.0);

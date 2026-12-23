@@ -468,7 +468,7 @@ class ModelActivity : Activity() {
         try {
             val dir = File(intent.getStringExtra(ResultActivity.DIR)!!)
             var own = ScanResult(dir)
-            if (!tile && own.pending) {
+            if (own.pending) {    // The tile too is cut from, and checked against, the finished maps.
                 runOnUiThread { if (id == loading) say(PREPARING) }
                 own = own.prepared()
             }

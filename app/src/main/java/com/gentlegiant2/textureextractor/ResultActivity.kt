@@ -497,8 +497,10 @@ class ResultActivity : Activity() {
         say("Making the seamless tile\nThis takes a few seconds")
         thread {
             val problem = try {
-                Seamless.make(r)
-                if (Seamless.isReady(r)) null else "Could not make a seamless tile"
+                // The rotation and smoothing first: the tile is cut from their results, and checked against them.
+                val own = r.prepared()
+                Seamless.make(own)
+                if (Seamless.isReady(own)) null else "Could not make a seamless tile"
             } catch (e: Exception) { "Could not make a seamless tile: ${e.message ?: e}"
             } catch (e: OutOfMemoryError) { "Not enough memory. Close other apps and try again" }
             runOnUiThread {

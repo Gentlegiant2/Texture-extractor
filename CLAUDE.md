@@ -22,6 +22,10 @@ Camera check (done) -> guided capture (done) -> merge of the whole area (done) -
 roughness and relief from the sweep, room light and glare removed, flat stays flat, sharper color (0.9) -> purple glare fix,
 video-style sweep, photographed surroundings in 3D, seamless tiling (next release)
 
+## To do
+- Tracker: use the gyro to correct for tilt and twist, and log match score and gyro readings during scans to see why
+  tracking drops.
+
 ## Merge (app/src/main/cpp)
 `merge.cpp` is plain C++ with no Android code, so it can be compiled and tested on a computer.
 The shot with the most neighbours sets the viewpoint, and the canvas grows to cover everything the placed shots saw

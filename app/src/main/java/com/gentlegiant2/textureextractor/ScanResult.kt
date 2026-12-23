@@ -25,7 +25,9 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
     val newMethod = o.optBoolean("new_method")
     val colorFile = File(dir, if (tiled) Seamless.COLOR else MergeJob.MERGED)
     val normalFile = File(dir, if (tiled) Seamless.NORMAL else if (aiMaps != null) AiNormals.NORMAL else MergeJob.NORMAL)
-    val roughFile = File(dir, if (tiled) Seamless.ROUGH else MergeJob.ROUGH)
+    /** True when the roughness map shown has the grain detail added, see Grain. */
+    val grain: Boolean = if (tiled) o.optBoolean("grain") else Grain.on(dir) && Grain.ready(dir)
+    val roughFile = File(dir, if (tiled) Seamless.ROUGH else if (grain) Grain.FILE else MergeJob.ROUGH)
     private val heightFile = File(dir, if (tiled) Seamless.HEIGHT else if (aiMaps != null) AiNormals.HEIGHT else MergeJob.HEIGHT)
     val width = o.getInt("width")
     val height = o.getInt("height")

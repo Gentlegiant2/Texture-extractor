@@ -198,6 +198,24 @@ Java_com_gentlegiant2_textureextractor_NativeShrink_normals(JNIEnv* env, jobject
     return JNI_TRUE;
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_gentlegiant2_textureextractor_NativeShrink_grain(JNIEnv* env, jobject, jobject color, jobject rough) {
+    AndroidBitmapInfo a, b;
+    void *in = nullptr, *out = nullptr;
+    if (AndroidBitmap_getInfo(env, color, &a) != 0 || AndroidBitmap_getInfo(env, rough, &b) != 0 ||
+        a.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || b.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        a.width != b.width || a.height != b.height) return JNI_FALSE;
+    if (AndroidBitmap_lockPixels(env, color, &in) != 0) return JNI_FALSE;
+    bool ok = AndroidBitmap_lockPixels(env, rough, &out) == 0;
+    if (ok) {
+        try { addGrain((const uint8_t*)in, a.stride, (uint8_t*)out, b.stride, (int)a.width, (int)a.height); }
+        catch (const std::exception&) { ok = false; }
+        AndroidBitmap_unlockPixels(env, rough);
+    }
+    AndroidBitmap_unlockPixels(env, color);
+    return ok;
+}
+
 // The seamless tile, see tile.h.
 static TilePlan* tile(jlong h) { return reinterpret_cast<TilePlan*>(h); }
 

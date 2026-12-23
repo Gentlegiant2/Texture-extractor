@@ -34,7 +34,7 @@ object MergeJob {
     const val HEIGHT = "height.r16"
     private const val MAX_POSITIONS = 40
     /** Raise this when merging improves, so older results are redone when opened. */
-    private const val ENGINE = 9
+    private const val ENGINE = 10
     /** A file of this name in a scan means the "New method" switch is off for it. */
     private const val OLD_METHOD = "old_method"
     /** What a merge makes that depends on the method. The color picture hardly does, so it stays where it is. */
@@ -65,6 +65,7 @@ object MergeJob {
             for (name in METHOD_FILES) File(d, name).renameTo(File(keep, name))
         }
         File(d, "merge.json").delete()
+        Grain.forget(d)
         val back = aside(d, on)
         val whole = METHOD_FILES.all { File(back, it).exists() } && try {
             JSONObject(File(back, "merge.json").readText()).optInt("engine") >= ENGINE
@@ -189,6 +190,7 @@ object MergeJob {
                 if (strength > 1 && !NativeShrink.normals(height, slope, normal)) return "Could not make the normal map"
                 val ok = File(d, NORMAL).outputStream().buffered().use { normal.compress(Bitmap.CompressFormat.PNG, 100, it) }
                 if (!ok) return "Could not save the normal map"
+                Grain.forget(d)
                 val row = IntArray(mapW)
                 for (y in 0 until mapH) {
                     for (x in row.indices) { val v = rough.get(y * mapW + x).toInt() and 0xff; row[x] = (0xff shl 24) or (v shl 16) or (v shl 8) or v }

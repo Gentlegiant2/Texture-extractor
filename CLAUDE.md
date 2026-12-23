@@ -10,7 +10,7 @@ textures with normal and height maps. Target phone: Galaxy S26 Ultra.
 - Main lens (camera 0) at about 15 cm: 12.5 MP RAW, focal length about 2829 px, only 3-4 mm depth of field.
   Samsung gives apps no full resolution RAW. RAW runs at about 17 ms per frame.
 - The two modes are shown as Normal and Macro. In Normal no automatic shot is taken until the user holds the phone where
-  they want it and taps Set height (12-40 cm, read from focus). `ScanSetup` scales spacing, coverage map and advice with it,
+  they want it and taps Set height (12 cm to 2 m, read from focus). `ScanSetup` scales spacing, coverage map and advice with it,
   and `scan.json` keeps it as `height_cm`.
 - Macro (`ScanMode.CLOSE`) uses the ultrawide (camera 2) at about 5 cm: about 1.7x finer detail, a third of the area.
   Experimental, because the phone may shade part of the picture that close. A scan never mixes modes.
@@ -27,7 +27,8 @@ video-style sweep, photographed surroundings in 3D, seamless tiling (0.10) -> ne
 repeat slider, rotate and blur the surroundings (0.11, works on the phone) -> 3D menu that swipes away,
 seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro names (0.14) -> color settings in the 3D view (0.15) ->
 level guide, far scans in a lit room (0.16) -> New method and AI normals switches (0.17) ->
-shape from the shots' angles in a lit room, AI normals build on it, sturdier tracking
+shape from the shots' angles in a lit room, AI normals build on it, sturdier tracking ->
+roughness from look-alike spots, Grain detail switch, scans from up to 2 m
 
 ## Level guide (Level.kt, LevelView.kt)
 A spirit level over the preview, from the game rotation vector. The way to hold the phone is taken at Set height (Macro:
@@ -146,8 +147,8 @@ picked from the stream every 0.45 brush widths, averaged down (green 1020x765, r
 Runs after `measureRelief` when at least 15 sweep frames found their place. Grid: 2 x 2 canvas half pixels. Uses green only.
 - `separate`: light = room (from the flash-off photos) + flash beam (both fixed in the picture) x falloff, one level per frame,
   and glare. The glare spot gives the flash's place and corrects each frame's tilt. Pose tilt from homographies alone is too rough.
-- `colorAndGlare`: even-lit color, then glare per angle ring averaged over about 9 pixels and compared with the surface's own
-  typical glare. Spots without data get the typical value. Single pixels say nothing: each spot sees glare about once per sweep.
+- `evenColor`: the even-lit color of every spot.
+- `shine`: roughness, see below.
 - `fineRelief`: slopes from detail against its own surroundings, so light errors and frame edges cannot make hills or steps. The
   sweep also tells how much of the photo relief is true (`share`: about 0.9 on matte stone, about 0 on glossy paint). Sharp color
   edges slide with parallax exactly like slopes do, which averaging never removes, hence the fixed doubt there.
@@ -160,6 +161,24 @@ Built with `-DMERGE_LOG`, the environment variable `SHINE=1` prints the measurem
 First real scan (glossy white door): height range 3.5 mm -> 0.26 mm, flash spots and lamp reflections gone from the color.
 Simulated with room light and sweep, relief fine/mid/broad: matte 0.92/0.97/0.94, rough 0.30 0.68/0.88/0.91 (photos alone
 0.66/0.84/0.69). Weak spots: bumpy glossy surfaces read too rough (0.30 reads 0.55), relief is 0.4-0.7 of true depth, fine weave is weak.
+
+## Roughness from the sweep (alike, fitCurve, shine in merge.cpp)
+The glare spot is tiny (on a desk scan only 18% of the area ever got within 5 mm of it), so a value per place only drew the
+sweep path: a waffle of blobs. Now spots that look alike (color lightness and grain against their surroundings) are pooled,
+their excess light over their own color is collected against the angle from the mirror direction, and one GGX lobe (plus a
+broad one and a level) is fitted to that curve with no part counted negatively. A curve with too little near-mirror data, or
+no visible reflection, takes the value of all spots together. With `flashTrust` 0 the first estimate stands.
+A second round runs if the first guess (from `separate`) was off by 0.06 or more. The engine uses at most 130 sweep frames.
+Simulated: true 0.30 reads 0.32, 0.50 reads 0.45 (was 0.25 and 0.14 as a first guess). Real desk scan: an even 0.31.
+Two finishes of the same color cannot be told apart and average.
+
+## Grain detail (Grain.kt, addGrain in shrink.h)
+A switch per scan on the result screen (a file `grain_on`). Writes `roughness_grain.png` beside the measured map: spots
+lighter than their surroundings in the color picture read rougher (wood pores, pits). It is a guess from color.
+
+## Far scans
+Up to 2 m, for big areas where fine detail does not matter. The flash is about 150 times weaker at 1 m than at 8 cm, so
+shine can only be measured in a dim room; in a lit one the whole surface gets one value. Not yet tried on the phone.
 
 ## Test data export (ExportJob.kt)
 Zip parts of at most about 24 MB in Download/Texture Extractor: the json files, `pNNN_lit1.jpg` and `pNNN_dark.jpg` (each 2x2 RAW

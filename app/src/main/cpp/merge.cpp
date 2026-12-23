@@ -2324,14 +2324,10 @@ struct Merger::Impl {
         return r0;
     }
 
-    static constexpr int RINGS = 9;
-    static constexpr float RING[RINGS + 1] = {0, 0.02f, 0.035f, 0.05f, 0.07f, 0.09f, 0.12f, 0.16f, 0.22f, 0.32f};
-
-    // Even-lit color of every spot, and how strongly it glares at each angle, averaged over a small neighbourhood.
-    void colorAndGlare(const Mat& toPlane) {
+    // Even-lit color of the surface, from every view of each spot.
+    void evenColor(const Mat& toPlane) {
         const int W = CW / 2, H = CH / 2;
         base = Img(W, H);
-        std::vector<Img> sum(RINGS, Img(W, H)), cnt(RINGS, Img(W, H));
         parallel(H, 64, [&](int y) {
             static thread_local std::vector<std::vector<Look>> row;
             static thread_local std::vector<float> us, vs;
@@ -2353,68 +2349,8 @@ struct Merger::Impl {
                     }
                 }
                 base.at(x, y) = rh;
-                for (auto& q : o) {
-                    const float t = std::sqrt(q.t);
-                    int b = 0;
-                    while (b < RINGS && t >= RING[b + 1]) b++;
-                    if (b >= RINGS) continue;
-                    const float ww = q.edge * (q.lamp > 0.003f ? 0.02f : 1.f);
-                    sum[b].at(x, y) += ww * std::clamp((q.value - rh * q.aa) / q.flash, -1.f, 20.f); cnt[b].at(x, y) += ww;
-                }
             }
         });
-        // What an ideal surface of each roughness would show in each ring.
-        const int R = 40;
-        auto value = [&](int k) { return 0.12f * std::pow(1 / 0.12f, k / (R - 1.f)); };
-        std::vector<std::array<float, RINGS>> ideal(R);
-        for (int k = 0; k < R; k++) for (int b = 0; b < RINGS; b++) {
-            float s = 0, z = 0;
-            for (int j = 0; j < 20; j++) { const float t = RING[b] + (RING[b + 1] - RING[b]) * (j + 0.5f) / 20; s += t * lobe(value(k), t * t); z += t; }
-            ideal[k][b] = s / z;
-        }
-        // Weighs the measured rings against each roughness. Without glare data the answer stays at "usual".
-        auto judgeRings = [&](const float* e, const float* c, float usual, float spread) {
-            float s = 0, z = 0, low = 1e30f, cost[40];
-            for (int k = 0; k < R; k++) {
-                float g = 0;
-                for (int b = 0; b < RINGS; b++) if (c[b] > 1e-3f) {
-                    const float m = ideal[k][b], sg = 0.35f * m + 0.015f, d = (e[b] / c[b] - m) / sg, n = std::min(1.f, c[b]);
-                    g += n * (4 * std::log(1 + d * d / 4) + 2 * std::log(sg));
-                }
-                const float l = std::log(value(k) / usual) / spread;
-                cost[k] = g / 2 + l * l / 2;
-                low = std::min(low, cost[k]);
-            }
-            for (int k = 0; k < R; k++) { const float g = std::exp(low - cost[k]); s += g; z += g * std::log(value(k)); }
-            return std::exp(z / s);
-        };
-        float e[RINGS], c[RINGS];
-        for (int b = 0; b < RINGS; b++) {
-            double s = 0, n = 0;
-            for (size_t q = 0; q < sum[b].d.size(); q++) { s += sum[b].d[q]; n += cnt[b].d[q]; }
-            c[b] = n > 1000 ? 4 : 0; e[b] = n > 0 ? (float)(4 * s / n) : 0;
-        }
-        const float usual = judgeRings(e, c, 0.5f, 1.5f);
-        // Real glare never follows the formula exactly. Compare each spot with this surface's own typical glare instead.
-        const int nearest = std::clamp((int)std::lround(std::log(usual / 0.12f) / std::log(1 / 0.12f) * (R - 1)), 0, R - 1);
-        for (int b = 0; b < RINGS; b++) if (c[b] > 0) {
-            const float own = std::clamp((e[b] / c[b]) / ideal[nearest][b], 0.4f, 2.5f);
-            for (auto& i : ideal) i[b] *= own;
-        }
-        if (LOG) { printf("rings"); for (int b = 0; b < RINGS; b++) printf(" %.2f", e[b] / 4); printf(" -> %.2f\n", usual); }
-        parallel(RINGS, 9, [&](int b) { sum[b] = box(box(sum[b], 9), 9); cnt[b] = box(box(cnt[b], 9), 9); });
-        rough = Img(W, H, usual);
-        std::vector<double> measured(H, 0), total(H, 0);
-        parallel(H, 64, [&](int y) {
-            for (int x = 0; x < W; x++) {
-                float e[RINGS], c[RINGS], n = 0;
-                for (int b = 0; b < RINGS; b++) { e[b] = 4 * sum[b].at(x, y); c[b] = 4 * cnt[b].at(x, y); if (RING[b] < 0.12f) n += c[b]; }
-                rough.at(x, y) = judgeRings(e, c, usual, 0.35f);
-                if (base.at(x, y) > 0) { total[y]++; measured[y] += n > 0.5f; }
-            }
-        });
-        stats.roughness = usual;
-        stats.roughnessMeasured = std::accumulate(measured.begin(), measured.end(), 0.0) / std::max(1.0, std::accumulate(total.begin(), total.end(), 0.0));
     }
     float typical = 0.5f;               // Overall roughness.
     Img slopeX, slopeY;                 // Slopes of the finished relief on the working grid, once known.
@@ -2439,6 +2375,219 @@ struct Merger::Impl {
                 row[x].push_back(o);
             }
         }
+    }
+
+    // ---- Shine, from places that look alike ----
+    // The flash's glare is a small spot, and most places never came near it. So places that look alike are taken to shine
+    // alike: what the frames saw of all of them together gives one curve of glare against angle, and how wide that curve
+    // is, is the roughness. Color only says which places belong together. The number comes from how they reflect the flash.
+
+    static constexpr int BINS = 40;             // Of the slope halfway between flash and lens, as seen from a spot.
+    static constexpr float BIN = 0.015f;
+    static constexpr int TONES = 3, GRAINS = 3, GROUPS = TONES * GRAINS;
+
+    struct Curve {                              // Glare against that slope, for one group of spots.
+        double w[BINS] = {}, e[BINS] = {}, t[BINS] = {};
+        void add(const Curve& o) { for (int b = 0; b < BINS; b++) { w[b] += o.w[b]; e[b] += o.e[b]; t[b] += o.t[b]; } }
+    };
+
+    // Which spots look alike: about as bright over a small area, and lighter, darker or even against their surroundings.
+    std::vector<uint8_t> alike() const {
+        const int W = base.w, H = base.h;
+        Img value(W, H), have(W, H);
+        for (size_t i = 0; i < base.d.size(); i++) if (base.d[i] > 0) { value.d[i] = base.d[i]; have.d[i] = 1; }
+        auto blur = [&](int r) {
+            Img a = box(box(value, r), r);
+            const Img n = box(box(have, r), r);
+            for (size_t i = 0; i < a.d.size(); i++) a.d[i] = n.d[i] > 0.02f ? a.d[i] / n.d[i] : 0;
+            return a;
+        };
+        const Img fine = blur(1), near = blur(4), around = blur(16);
+        std::vector<float> grain, tone;
+        for (size_t i = 0; i < base.d.size(); i += 7) if (have.d[i] > 0 && around.d[i] > 0) {
+            grain.push_back(fine.d[i] / around.d[i]);
+            tone.push_back(std::log(std::max(0.004f, near.d[i])));
+        }
+        std::vector<uint8_t> group(base.d.size(), 255);
+        if (tone.size() < 100) return group;
+        std::sort(grain.begin(), grain.end());
+        std::sort(tone.begin(), tone.end());
+        const float darker = grain[grain.size() / 4], lighter = grain[grain.size() * 3 / 4];
+        // Up to three brightnesses that really differ, such as a label or a strip of tape on a darker surface.
+        float mid[TONES] = {tone[tone.size() / 20], tone[tone.size() / 2], tone[tone.size() * 19 / 20]};
+        for (int it = 0; it < 12; it++) {
+            double sum[TONES] = {}, n[TONES] = {};
+            for (const float v : tone) {
+                int k = 0;
+                for (int j = 1; j < TONES; j++) if (std::abs(v - mid[j]) < std::abs(v - mid[k])) k = j;
+                sum[k] += v; n[k]++;
+            }
+            for (int j = 0; j < TONES; j++) if (n[j] > 0) mid[j] = (float)(sum[j] / n[j]);
+        }
+        std::sort(mid, mid + TONES);
+        int name[TONES] = {0, 0, 0};
+        float last = mid[0];
+        for (int j = 1; j < TONES; j++) {
+            name[j] = name[j - 1];
+            if (mid[j] - last > std::log(1.35f)) { name[j]++; last = mid[j]; }
+        }
+        for (size_t i = 0; i < base.d.size(); i++) if (have.d[i] > 0 && around.d[i] > 0) {
+            const float v = std::log(std::max(0.004f, near.d[i])), g = fine.d[i] / around.d[i];
+            int k = 0;
+            for (int j = 1; j < TONES; j++) if (std::abs(v - mid[j]) < std::abs(v - mid[k])) k = j;
+            group[i] = (uint8_t)(name[k] * GRAINS + (g < darker ? 0 : g > lighter ? 2 : 1));
+        }
+        return group;
+    }
+
+    // The roughness that best explains a curve: a narrow reflection of that roughness, perhaps a broad one under it,
+    // and a level for what is not reflection. False if the curve says too little.
+    static bool fitCurve(const Curve& c, float& roughness) {
+        std::vector<double> x, y, w, n;
+        double near = 0;
+        for (int b = 0; b < BINS; b++) if (c.w[b] > 20) {
+            x.push_back(c.t[b] / c.w[b]); y.push_back(c.e[b] / c.w[b]); n.push_back(c.w[b]);
+            if (x.back() < 0.07) near += c.w[b];
+        }
+        if (near < 300 || x.size() < 12) return false;
+        std::vector<double> sorted = n;
+        std::sort(sorted.begin(), sorted.end());
+        double total = 0;
+        for (size_t i = 0; i < x.size(); i++) {
+            w.push_back(std::min(n[i], sorted[sorted.size() / 2]) / std::pow(0.02 + 0.1 * std::abs(y[i]), 2));
+            total += w.back();
+        }
+        for (double& v : w) v /= total;
+        // Weighted misfit of the best mix of the given curves and a level, with no curve counted negatively.
+        auto misfit = [&](const std::vector<double>* first, const std::vector<double>* second) {
+            double best = 1e30;
+            for (int use = 0; use < 4; use++) {
+                if (((use & 1) && !first) || ((use & 2) && !second)) continue;
+                const std::vector<double>* col[3];
+                int m = 0;
+                if (use & 1) col[m++] = first;
+                if (use & 2) col[m++] = second;
+                std::vector<double> a((size_t)(m + 1) * (m + 1), 0), r(m + 1, 0);
+                for (size_t i = 0; i < x.size(); i++) for (int j = 0; j <= m; j++) {
+                    const double cj = j < m ? (*col[j])[i] : 1;
+                    for (int k = 0; k <= m; k++) a[(size_t)j * (m + 1) + k] += w[i] * cj * (k < m ? (*col[k])[i] : 1);
+                    r[j] += w[i] * cj * y[i];
+                }
+                if (!solve(a, r, m + 1)) continue;
+                bool ok = true;
+                for (int j = 0; j < m; j++) ok &= r[j] >= 0;
+                if (!ok) continue;
+                double sum = 0;
+                for (size_t i = 0; i < x.size(); i++) {
+                    double e = y[i] - r[m];
+                    for (int j = 0; j < m; j++) e -= r[j] * (*col[j])[i];
+                    sum += w[i] * e * e;
+                }
+                best = std::min(best, sum);
+            }
+            return best;
+        };
+        auto curve = [&](float r) {
+            std::vector<double> v;
+            for (const double s : x) v.push_back(lobe(r, (float)(s * s)));
+            return v;
+        };
+        constexpr int R = 60;
+        const std::vector<double> broad[3] = {curve(0.55f), curve(0.7f), curve(0.9f)};
+        const float wide[3] = {0.55f, 0.7f, 0.9f};
+        double cost[R], low = 1e30;
+        for (int k = 0; k < R; k++) {
+            const float r = 0.12f * std::pow(0.85f / 0.12f, k / (R - 1.f));
+            const std::vector<double> narrow = curve(r);
+            cost[k] = misfit(&narrow, nullptr);
+            for (int b = 0; b < 3; b++) if (wide[b] > r + 0.15f) cost[k] = std::min(cost[k], misfit(&narrow, &broad[b]));
+            low = std::min(low, cost[k]);
+        }
+        double sum = 0, weight = 0;
+        for (int k = 0; k < R; k++) {
+            const double g = std::exp(-(cost[k] - low) / (0.05 * low + 1e-9));
+            sum += g * std::log(0.12 * std::pow(0.85 / 0.12, k / (R - 1.0))); weight += g;
+        }
+        const double flat = misfit(nullptr, nullptr);
+        if (LOG) printf("fit rough %.3f misfit %.5f flat %.5f near %.0f\n", std::exp(sum / weight), low, flat, near);
+        if (low > 0.7 * flat) return false;   // No reflection shows in it, so it says nothing.
+        roughness = (float)std::exp(sum / weight);
+        return true;
+    }
+
+    void shine(const Mat& toPlane) {
+        const int W = CW / 2, H = CH / 2;
+        constexpr int PARTS = 16, ROWS = 3, COLS = 2;   // A sample of the spots is plenty.
+        constexpr float FAR = 0.22f, NEAR = 0.07f;
+        const std::vector<uint8_t> group = alike();
+        std::vector<std::array<Curve, GROUPS>> part;
+        std::vector<double> close, seen;
+        std::array<Curve, GROUPS> curve;
+        const bool drowned = flashTrust <= 0;     // The room light hides the glare, so the first estimate stands.
+        float usual = typical;
+        // A second round, when the first says the surface is not what was first guessed: the guess is used to tell how
+        // much glare still reaches the views that give each spot's own color.
+        for (int pass = 0; pass < 2; pass++) {
+        const float guess = usual;
+        part.assign(PARTS, {});
+        close.assign(PARTS, 0);
+        seen.assign(PARTS, 0);
+        parallel(PARTS, PARTS, [&](int c) {
+            std::vector<std::vector<Look>> row;
+            std::vector<float> us, vs;
+            for (int y = c * ROWS; y < H; y += PARTS * ROWS) {
+                gather(toPlane, y, row, us, vs);
+                for (int x = 0; x < W; x += COLS) {
+                    const auto& o = row[x];
+                    const int g = group[(size_t)y * W + x];
+                    if (g == 255 || o.size() < 3) continue;
+                    // The spot's own color, only from views well away from the glare.
+                    float rh = 0;
+                    int away = 0;
+                    for (int k = 0; k < 3; k++) {
+                        float s = 0, t = 1e-12f;
+                        away = 0;
+                        for (const Look& q : o) {
+                            if (q.t < FAR * FAR) continue;
+                            const float soft = 0.05f * std::max(rh, 0.05f) * q.aa + 0.002f, d = k ? (q.value - rh * q.aa - q.flash * lobe(guess, q.t)) / soft : 0;
+                            const float w = q.edge * (q.lamp > 0.003f ? 0.02f : 1.f) / (1 + d * d / 5);
+                            s += w * q.aa * (q.value - q.flash * lobe(guess, q.t)); t += w * q.aa * q.aa;
+                            away++;
+                        }
+                        rh = std::max(0.004f, s / t);
+                    }
+                    if (away < 3) continue;
+                    seen[c]++;
+                    bool glared = false;
+                    Curve& curve = part[c][g];
+                    for (const Look& q : o) {
+                        const float slope = std::sqrt(q.t);
+                        const int b = (int)(slope / BIN);
+                        glared |= slope < NEAR;
+                        if (b >= BINS) continue;
+                        const float w = q.edge * (q.lamp > 0.003f ? 0.02f : 1.f);
+                        curve.w[b] += w; curve.t[b] += w * slope;
+                        curve.e[b] += w * std::clamp((q.value - rh * q.aa) / q.flash, -1.f, 40.f);
+                    }
+                    close[c] += glared;
+                }
+            }
+        });
+        curve = {};
+        for (auto& p : part) for (int g = 0; g < GROUPS; g++) curve[g].add(p[g]);
+        Curve whole;
+        for (const Curve& c : curve) whole.add(c);
+        if (drowned || !fitCurve(whole, usual) || std::abs(usual - guess) < 0.06f) break;
+        }
+        if (LOG) for (int g = 0; g < GROUPS; g++) for (int b = 0; b < BINS; b++) if (curve[g].w[b] > 0)
+            printf("curve %d %d %.0f %.5f %.6f\n", g, b, curve[g].w[b], curve[g].t[b] / curve[g].w[b], curve[g].e[b] / curve[g].w[b]);
+        float value[GROUPS];
+        for (int g = 0; g < GROUPS; g++) if (drowned || !fitCurve(curve[g], value[g])) value[g] = usual;
+        rough = Img(W, H, usual);
+        for (size_t i = 0; i < group.size(); i++) if (group[i] != 255) rough.d[i] = value[group[i]];
+        rough = box(box(rough, 2), 2);
+        stats.roughness = usual;
+        stats.roughnessMeasured = std::accumulate(close.begin(), close.end(), 0.0) / std::max(1.0, std::accumulate(seen.begin(), seen.end(), 0.0));
     }
 
     // Fine slopes: how the detail around each spot changes as the flash moves. Only detail against its own surroundings
@@ -3114,7 +3263,7 @@ struct Merger::Impl {
         const Mat toPlane = inverse(toCanvas);
         typical = separate(pose, toPlane);
         slopeX = Img(); slopeY = Img();
-        colorAndGlare(toPlane);
+        evenColor(toPlane);
         // The relief from the photos alone, split into fine and middle sized shapes.
         const Img photo = std::move(relief);
         Img part[2];
@@ -3145,7 +3294,8 @@ struct Merger::Impl {
         });
         // Bumps spread the glare. Now that they are known, what is left is the roughness itself.
         slopes(relief, slopeX, slopeY);
-        colorAndGlare(toPlane);
+        evenColor(toPlane);
+        shine(toPlane);
         slopeX = Img(); slopeY = Img();
         cleanColor(toPlane, (float)share[0]);
         return true;

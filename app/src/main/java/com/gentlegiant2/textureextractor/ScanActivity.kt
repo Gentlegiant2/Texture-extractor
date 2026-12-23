@@ -195,7 +195,8 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             onProblem("Can't read the distance yet. Hold still a moment")
             return
         }
-        if (now < ScanSetup.LOWEST - 0.5 || now > ScanSetup.HIGHEST + 0.5) {
+        // Far away the distance read from focus is rough, so a reading a bit past the limit counts as the limit.
+        if (now < ScanSetup.LOWEST - 0.5 || now > ScanSetup.HIGHEST * 1.25) {
             onProblem("Hold it between ${ScanSetup.LOWEST} and ${ScanSetup.HIGHEST} cm, then set the height")
             return
         }
@@ -451,12 +452,13 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
 
             fun px(v: Double) = (width / 2 + (v - viewX) * zoom).toFloat()
             fun py(v: Double) = (height / 2 - (v - viewY) * zoom).toFloat()
-            // Lines every 5 cm make the zooming easy to see.
+            // Lines every 5 cm make the zooming easy to see, farther apart when scanning from high up.
             val reach = max(width, height) / 2 / zoom
-            var g = ceil((viewX - reach) / 5) * 5
-            while (g < viewX + reach) { canvas.drawLine(px(g), 0f, px(g), height.toFloat(), grid); g += 5 }
-            g = ceil((viewY - reach) / 5) * 5
-            while (g < viewY + reach) { canvas.drawLine(0f, py(g), width.toFloat(), py(g), grid); g += 5 }
+            val gap = if (setup.distance <= 40) 5.0 else if (setup.distance <= 100) 20.0 else 50.0
+            var g = ceil((viewX - reach) / gap) * gap
+            while (g < viewX + reach) { canvas.drawLine(px(g), 0f, px(g), height.toFloat(), grid); g += gap }
+            g = ceil((viewY - reach) / gap) * gap
+            while (g < viewY + reach) { canvas.drawLine(0f, py(g), width.toFloat(), py(g), grid); g += gap }
             for ((sx, sy) in shots)
                 canvas.drawRect(px(sx - setup.halfWidth), py(sy + setup.halfHeight), px(sx + setup.halfWidth), py(sy - setup.halfHeight), patch)
             for ((i, j) in swept)

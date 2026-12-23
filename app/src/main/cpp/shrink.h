@@ -49,6 +49,46 @@ inline float shrinkSweep(const uint8_t* raw, size_t stride, int w, int h, const 
     return (float)blown / ((size_t)gw * gh);
 }
 
+// Grain detail: adds variation to a gray roughness picture from the color picture of the same size. Spots lighter than
+// their surroundings read rougher, as the open grain in wood or the pits in stone usually are. A guess, not a
+// measurement. Both are RGBA; rough is changed in place.
+inline void addGrain(const uint8_t* color, size_t colorStride, uint8_t* rough, size_t roughStride, int w, int h) {
+    constexpr int R = 12;
+    const size_t n = (size_t)w * h;
+    // Black corners that no shot covered are holes, kept out of the surroundings.
+    std::vector<float> g(n), a(n), m(n), t(n);
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        const float v = color[(size_t)y * colorStride + 4 * (size_t)x + 1];
+        g[(size_t)y * w + x] = v;
+        m[(size_t)y * w + x] = v > 3 ? 1.f : 0.f;
+        a[(size_t)y * w + x] = v > 3 ? v : 0.f;
+    }
+    // Running average along lines of count values, step apart, with the ends held.
+    auto average = [&](const float* in, float* out, int count, size_t step) {
+        float sum = 0;
+        for (int i = -R; i <= R; i++) sum += in[step * std::clamp(i, 0, count - 1)];
+        for (int i = 0; i < count; i++) {
+            out[step * i] = sum / (2 * R + 1);
+            sum += in[step * std::min(i + R + 1, count - 1)] - in[step * std::max(i - R, 0)];
+        }
+    };
+    for (std::vector<float>* picture : {&a, &m})
+        for (int pass = 0; pass < 3; pass++) {      // Three rounds come close to a smooth bell shaped blur.
+            for (int y = 0; y < h; y++) average(&(*picture)[(size_t)y * w], &t[(size_t)y * w], w, 1);
+            for (int x = 0; x < w; x++) average(&t[x], &(*picture)[x], h, w);
+        }
+    // Now lighter or darker than around.
+    for (size_t i = 0; i < n; i++) g[i] = g[i] > 3 ? g[i] / std::max(1.f, a[i] / std::max(1e-3f, m[i])) - 1 : 0.f;
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        float s = 0;
+        for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++)
+            s += (2 - std::abs(i)) * (2 - std::abs(j)) * g[(size_t)std::clamp(y + j, 0, h - 1) * w + std::clamp(x + i, 0, w - 1)];
+        uint8_t* o = rough + (size_t)y * roughStride + 4 * (size_t)x;
+        const long v = std::lround(o[0] + 255 * 0.6f * std::clamp(s / 16, -0.05f, 0.35f));
+        o[0] = o[1] = o[2] = (uint8_t)std::clamp(v, 0l, 255l);
+    }
+}
+
 // Normals (OpenGL style, green up) from upright 16 bit heights. slope turns a difference of 1 between neighbours into a slope.
 // Eight bits cannot hold the slopes of a nearly flat surface, so those need a slope larger than the true one.
 inline void normalsFromHeight(const uint16_t* h, int w, int hgt, float slope, uint8_t* rgba, size_t stride) {

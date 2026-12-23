@@ -242,6 +242,7 @@ class ResultActivity : Activity() {
         if (!waiting && !working) {
             sheet.item(R.drawable.ic_method, "New method", if (MergeJob.newMethod(dir)) "On" else "Off") { switchMethod() }
             sheet.item(R.drawable.ic_ai, "AI normals", if (AiNormals.on(dir)) "On" else "Off") { switchAi() }    // AI normals
+            sheet.item(R.drawable.ic_grain, "Grain detail", if (Grain.on(dir)) "On" else "Off") { switchGrain() }
             if (r != null) sheet.item(R.drawable.ic_refresh, "Merge again") { MergeJob.forgetAside(dir); begin() }
             if (MergeJob.isReady(dir) && !ExportJob.isRunning()) sheet.item(R.drawable.ic_export, "Export test data") { startExport() }
         }
@@ -258,7 +259,7 @@ class ResultActivity : Activity() {
             else "Relief: about %.2f mm from lowest to highest".format(r.heightRangeMm),
         )
         if (!r.guessed) lines += if (r.roughnessMeasured < 0.005) "Shine: ${shine(r)}, one value for the whole surface"
-            else "Shine: %s, measured on %.0f%% of the area and estimated elsewhere".format(shine(r), r.roughnessMeasured * 100)
+            else "Shine: %s. The flash's reflection passed over %.0f%% of the area, the rest goes by places that look alike".format(shine(r), r.roughnessMeasured * 100)
         if (r.roomLight > 0.55) lines += "Room light was %.0f%% of the light, so ".format(r.roomLight * 100) +
             (when {
                 r.fromAngles >= 0.99 -> "shine is one value and the shape is measured from the angles of your shots. "
@@ -266,6 +267,7 @@ class ResultActivity : Activity() {
                 else -> "shine and fine relief are evened out. "
             }) +
             "Dim it or scan lower for shine and finer detail"
+        if (t.grain) lines += "Grain detail: the fine variation in the roughness map is a guess from the color, not measured"
         if (r.sweepUsed > 0) lines += "Shine sweep: ${r.sweepUsed} frames used"
         lines += "Measured with the ${if (r.newMethod) "new" else "old"} method"
         // AI normals
@@ -321,6 +323,32 @@ class ResultActivity : Activity() {
         if (MergeJob.isBusy()) return toast("Another scan is being merged. Try again when it's done")
         MergeJob.setNewMethod(dir, !MergeJob.newMethod(dir))
         if (MergeJob.isReady(dir)) show() else begin()    // Instant if both ways have been made before.
+    }
+
+    /** Grain detail: the roughness map with variation from the color added, see Grain. */
+    private fun switchGrain() {
+        Grain.set(dir, !Grain.on(dir))
+        if (MergeJob.isReady(dir)) show()
+    }
+
+    private fun makeGrain() {
+        working = true
+        ready(false)
+        say("Adding grain detail\nThis takes a few seconds")
+        thread {
+            val problem = try { Grain.make(dir); null
+            } catch (e: Exception) { "Grain detail turned off. ${e.message ?: e}"
+            } catch (e: OutOfMemoryError) { "Grain detail turned off. Not enough memory" }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                working = false
+                if (problem != null) {
+                    Grain.set(dir, false)
+                    toast(problem)
+                }
+                show()
+            }
+        }
     }
 
     // AI normals, up to the next comment.
@@ -405,6 +433,14 @@ class ResultActivity : Activity() {
         }
         result = r
         labels()
+        if (Grain.on(dir) && !Grain.ready(dir)) {
+            holder.removeAllViews()
+            viewer = null
+            shown = null
+            shownArea = null
+            makeGrain()
+            return
+        }
         if (seamless && !Seamless.isReady(r)) {
             makeTile(r)
             return

@@ -27,7 +27,7 @@ enum class ScanMode(
 class ScanSetup(val mode: ScanMode, height: Double = mode.distance) {
     companion object {
         const val LOWEST = 12
-        const val HIGHEST = 40
+        const val HIGHEST = 200       // Far up, for big areas where the finest detail does not matter.
     }
 
     val distance = if (mode == ScanMode.NORMAL) height.coerceIn(LOWEST.toDouble(), HIGHEST.toDouble()) else mode.distance

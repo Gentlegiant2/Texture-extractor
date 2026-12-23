@@ -255,8 +255,10 @@ class ResultActivity : Activity() {
             if (r.guessed) "Relief is only guessed. Scan at least 3 positions to measure it"
             else "Relief: about %.2f mm from lowest to highest".format(r.heightRangeMm),
         )
-        if (!r.guessed) lines += "Shine: %s, measured on %.0f%% of the area and estimated elsewhere".format(
-            shine(r), r.roughnessMeasured * 100)
+        if (!r.guessed) lines += if (r.roughnessMeasured < 0.005) "Shine: ${shine(r)}, one value for the whole surface"
+            else "Shine: %s, measured on %.0f%% of the area and estimated elsewhere".format(shine(r), r.roughnessMeasured * 100)
+        if (r.roomLight > 0.55) lines += "Room light was %.0f%% of the light, so shine and fine relief are evened out. ".format(r.roomLight * 100) +
+            "Dim it or scan lower for more"
         if (r.sweepUsed > 0) lines += "Shine sweep: ${r.sweepUsed} frames used"
         Sheet(this).title("Details").text(lines.joinToString("\n")).show()
     }

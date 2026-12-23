@@ -508,6 +508,9 @@ struct Merger::Impl {
     std::vector<std::vector<float>> lightCells;
     Img relief;                         // Height in canvas half pixels, positive towards the camera.
     Bend bend;
+    // How far the light can be trusted to show the surface: 1 when the flash does most of the lighting, 0 when the room
+    // light drowns it. Shine and fine relief are calmed down with it, or they would be noise.
+    float flashTrust = 1;
     double focalHalf = 1414;
     double refDistanceMm = 150;
     double color[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -1382,11 +1385,18 @@ struct Merger::Impl {
             }
             evenLight = Img(CW, CH, 1);
         }
+        // With a sweep the relief is put together later, and calmed there.
+        auto calm = [&] {
+            const float c = swept() ? 1 : std::max(0.2f, flashTrust);
+            if (c < 1) for (Img* g : {&gx, &gy}) for (float& v : g->d) v *= c;
+        };
+        calm();
         relief = integrate(gx, gy, broad, sure);
         if (views.size() >= 3) {
             measureRoughness(pose, toPlane);
             for (int pass = 0; pass < PASSES && shiny > 0.03; pass++) {
                 shading(used, pose, toPlane, gx, gy);
+                calm();
                 relief = integrate(gx, gy, broad, sure);
                 measureRoughness(pose, toPlane);
             }
@@ -1880,6 +1890,34 @@ struct Merger::Impl {
             for (int k = 0; k < n; k++) { w.x[k] = extra.x[k] + (pass ? w.x[k] : 0); w.y[k] = extra.y[k] + (pass ? w.y[k] : 0); w.ok[k] = extra.ok[k]; }
         }
         return seen > n * 0.06 && good > seen * 0.35;
+    }
+
+    // Share of the light on the surface that is the room's and not the flash's, going by the flash-off photos.
+    double roomShare(const std::vector<Shot>& shots, const SweepFile& sweep, const std::vector<int>& heads) const {
+        auto mean = [](const Img& q) {
+            double s = 0; size_t n = 0;
+            for (float v : q.d) if (v >= 0) { s += v; n++; }
+            return n ? s / n : 0.0;
+        };
+        std::vector<double> all;
+        for (auto& d : sweep.darks) for (int i : heads) if (frames[i].used && frames[i].position == d.position) {
+            Dng r;
+            std::string error;
+            if (!r.open(d.file, error) || (r.w & ~1) != w || (r.h & ~1) != h) continue;
+            const double lit = mean(quarterGreen(*frames[i].raw, hw / 2, hh / 2)), dark = mean(quarterGreen(r, hw / 2, hh / 2));
+            const double level = d.exposure > 0 && shots[i].exposure > 0 ? d.exposure / shots[i].exposure : 1;
+            if (lit > 0) all.push_back(std::clamp(dark / level / lit, 0.0, 1.0));
+        }
+        if (all.empty()) return 0;
+        std::nth_element(all.begin(), all.begin() + all.size() / 2, all.end());
+        return all[all.size() / 2];
+    }
+
+    // Enough sweep frames found their place to measure from.
+    bool swept() const {
+        int moving = 0;
+        for (auto& s : sources) moving += frames[s.frame].raw == nullptr;
+        return moving >= 15;
     }
 
     // Loads the flash-off photos and the sweep, and places every sweep frame.
@@ -2750,7 +2788,7 @@ struct Merger::Impl {
         int moving = 0;
         for (auto& s : sources) moving += frames[s.frame].raw == nullptr;
         stats.sweepUsed = moving;
-        if (moving < 15) return false;
+        if (!swept()) return false;
         std::vector<int> used;
         for (auto& s : sources) used.push_back(s.frame);
         Mat toCanvas;
@@ -2781,10 +2819,11 @@ struct Merger::Impl {
         fineRelief(toPlane, known, share, fine);
         const Img all = broadShape(used, pose, toPlane);
         relief = Img(CW, CH);
+        const float calm = std::max(0.2f, flashTrust);    // Parallax is plain geometry and needs no calming.
         parallel(CH, 64, [&](int y) {
             for (int x = 0; x < CW; x++)
-                relief.at(x, y) = 2 * fine.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f) + all.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f) +
-                    (float)share[0] * part[0].at(x, y) + (float)share[1] * part[1].at(x, y);
+                relief.at(x, y) = all.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f) + calm * (2 * fine.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f) +
+                    (float)share[0] * part[0].at(x, y) + (float)share[1] * part[1].at(x, y));
         });
         // Bumps spread the glare. Now that they are known, what is left is the roughness itself.
         slopes(relief, slopeX, slopeY);
@@ -2966,6 +3005,8 @@ struct Merger::Impl {
         if (s.size() < 100) return;
         std::nth_element(s.begin(), s.begin() + s.size() / 2, s.end());
         stats.steepness = s[s.size() / 2];
+        // Calmed relief must not get its normals strengthened again.
+        if (flashTrust < 1) stats.steepness = std::max(stats.steepness, 0.04);
     }
 
     // Largest rectangle of cells that are covered and not marked.
@@ -3341,6 +3382,8 @@ std::string Merger::prepare(const std::vector<Shot>& shots, const Lens& lens, co
     });
     if (cancelled) return "Stopped";
     m.judge();
+    m.stats.roomShare = m.roomShare(shots, sweep, heads);
+    m.flashTrust = (float)std::clamp((0.75 - m.stats.roomShare) / 0.25, 0.0, 1.0);
     if (sweep.frames.size() >= 15) {
         m.addSweep(shots, sweep, heads, spots, R, focalPx, cancelled, progress);
         if (cancelled) return "Stopped";
@@ -3355,6 +3398,12 @@ std::string Merger::prepare(const std::vector<Shot>& shots, const Lens& lens, co
     progress = 480;
     if (!m.sources.empty()) m.measureFromSweep();
     if (cancelled) return "Stopped";
+    // A patchy shine map made from too little flash looks worse than one even value.
+    if (m.flashTrust < 1) {
+        const float typical = (float)m.stats.roughness;
+        for (float& v : m.rough.d) v = typical + m.flashTrust * (v - typical);
+        m.stats.roughnessMeasured *= m.flashTrust;
+    }
     m.sources.clear();
     m.darks.clear();
     progress = 495;

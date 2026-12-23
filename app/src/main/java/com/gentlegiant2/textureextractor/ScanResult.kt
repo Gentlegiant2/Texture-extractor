@@ -35,6 +35,8 @@ class ScanResult(val dir: File, val tiled: Boolean = false) {
         private set
     /** Sweep frames that helped, 0 if there was no sweep or none could be placed. */
     val sweepUsed = o.optInt("sweep_used")
+    /** Share of the light in the photos that came from the room and not the flash. */
+    val roomLight = o.optDouble("room_light", 0.0)
     val whiteFromFlash = o.optBoolean("white_from_flash")
     val positions = o.getInt("positions")
     val positionsUsed = o.getInt("positions_used")

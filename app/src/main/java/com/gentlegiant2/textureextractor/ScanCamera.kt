@@ -25,6 +25,7 @@ import android.hardware.camera2.params.TonemapCurve
 import android.media.ExifInterface
 import android.media.Image
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -58,7 +59,8 @@ class ScanCamera(
     /** Called on background threads. */
     interface Listener {
         fun onStatus(message: String, distanceCm: Double?, x: Double, y: Double)
-        fun onShot(shots: List<Pair<Double, Double>>, detail: Bitmap)
+        /** roomy: the room's light is much stronger than the flash, which spoils the shine and relief measurements. */
+        fun onShot(shots: List<Pair<Double, Double>>, detail: Bitmap, roomy: Boolean)
         /** A sweep frame was saved. frames counts all of this scan's. */
         fun onSweep(frames: Int, x: Double, y: Double)
         /** The sweep stopped by itself. */
@@ -71,6 +73,12 @@ class ScanCamera(
         private const val LIT = 6
         private const val DARK = 3
         private const val KEEP = 3
+        /** Farther than this, in cm, the flash is turned up where the phone allows it. */
+        private const val BOOST_FROM = 20
+        /** A flash-off frame this bright next to a lit one means the room's light is in charge. */
+        private const val ROOMY = 0.55
+        /** Tilted more than this, in degrees, no shot is taken by itself: too much would be out of focus. */
+        private const val TILT_LIMIT = 15f
         private const val EXPOSURE_NS = 4_000_000L
         private const val SWEEP = "sweep"
         private const val STREAM_NS = 33_333_333L    // The sweep streams 30 frames a second.
@@ -92,7 +100,7 @@ class ScanCamera(
         val lit get() = result.request.tag == "lit"
     }
 
-    private class Burst(val manual: Boolean, val x: Double, val y: Double, val distance: Double?) {
+    private class Burst(val manual: Boolean, val x: Double, val y: Double, val distance: Double?, val off: Level.Off?) {
         val images = HashMap<Long, Image>()
         val results = ArrayList<TotalCaptureResult>()
         var failed = 0
@@ -101,11 +109,27 @@ class ScanCamera(
 
     /** Changes once, when the height of a normal scan is set. */
     @Volatile var setup = initial
+        set(value) {
+            val before = boost(field)
+            field = value
+            if (before == boost(value)) return
+            // The light changes, and the preview has to meter for it before the first shot.
+            handler.post {
+                val s = session
+                if (closed || sweeping || s == null) return@post
+                pauseUntil = SystemClock.elapsedRealtime() + 700
+                guard { s.setRepeatingRequest(previewRequest(null), previewCallback, handler) }
+            }
+        }
+    /** How far the phone is from the way this scan is held, and whether that way has been chosen. */
+    @Volatile var off: Level.Off? = null
+    @Volatile var offCounts = false
     private val mode = initial.mode
     private val manager = context.getSystemService(CameraManager::class.java)
     private val sensors = context.getSystemService(SensorManager::class.java)
     private val id = if (mode == ScanMode.CLOSE) findCloseLens() else "0"
     private val cc = manager.getCameraCharacteristics(id)
+    private val strongest = if (Build.VERSION.SDK_INT >= 35) cc.get(CC.FLASH_TORCH_STRENGTH_MAX_LEVEL) ?: 1 else 1
     private val mainLens: String? = if (mode == ScanMode.CLOSE) null else findMainLens()
     private val focalPx = cc.get(CC.LENS_INTRINSIC_CALIBRATION)?.get(0)?.toDouble()?.takeIf { it > 0 }
         ?: if (mode == ScanMode.CLOSE) 1633.0 else 2829.0
@@ -158,6 +182,15 @@ class ScanCamera(
 
     fun shootNow() { tapped = true }
 
+    /** The flash level for a height, or null to leave it as the phone has it. */
+    private fun boost(s: ScanSetup) = if (strongest > 1 && s.distance > BOOST_FROM) strongest else null
+
+    /** Turns the light on. Higher up it has to compete with the room's, so it is turned up. */
+    private fun CaptureRequest.Builder.lightUp() {
+        set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+        if (Build.VERSION.SDK_INT >= 35) boost(setup)?.let { set(CaptureRequest.FLASH_STRENGTH_LEVEL, it) }
+    }
+
     // ---- Shine sweep ----
 
     private class SweepShot(val x: Double, val y: Double, val distance: Double?, val speed: Double, val tracked: Boolean)
@@ -168,6 +201,7 @@ class ScanCamera(
     private var sweepStarting = false   // Asked for, not streaming yet.
     private var sweepTime = 0L
     private var sweepIso = 0
+    private var sweepShare = 0.25       // Light in a sweep frame next to a photo.
     private var sweepWaiting = 0        // Frames picked but not saved yet.
     private var sweepAsked = 0L
     private var sweepX = 0.0
@@ -191,10 +225,14 @@ class ScanCamera(
             if (closed || on == (sweeping || sweepStarting)) return@post
             if (on && (exposure == 0L || !dir.exists())) { listener.onSweepEnd(); return@post }
             if (on) {
-                // Four times darker than the photos, so reflections are not blown out, and short against motion blur.
-                val total = exposure.toDouble() * iso / 4
+                // Close up the frames are four times darker than the photos, so reflections are not blown out. Higher up
+                // the flash's reflection is far weaker and the frames can take more light. Blur also shrinks with
+                // height, so the time can grow.
+                val times = setup.distance / mode.distance
+                sweepShare = (0.25 * times * times).coerceIn(0.25, 1.0)
+                val total = exposure.toDouble() * iso * sweepShare
                 val isoRange = cc.get(CC.SENSOR_INFO_SENSITIVITY_RANGE)!!
-                sweepTime = minOf(1_000_000L, exposure)
+                sweepTime = minOf((1_000_000 * times.coerceAtLeast(1.0)).toLong(), exposure)
                 sweepIso = isoRange.clamp((total / sweepTime).toInt())
                 if (total / sweepTime < isoRange.lower) sweepTime = cc.get(CC.SENSOR_INFO_EXPOSURE_TIME_RANGE)!!.clamp((total / isoRange.lower).toLong())
                 sweepX = 1e9
@@ -259,26 +297,27 @@ class ScanCamera(
             set(CaptureRequest.SENSOR_EXPOSURE_TIME, sweepTime)
             set(CaptureRequest.SENSOR_SENSITIVITY, sweepIso)
             set(CaptureRequest.SENSOR_FRAME_DURATION, STREAM_NS)
-            set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+            lightUp()
             // The frames are darker than the photos. This brightens the picture on screen only, never the RAW data.
             val modes = cc.get(CC.TONEMAP_AVAILABLE_TONE_MAP_MODES)
             if (modes?.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE) == true) {
                 set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)
                 set(CaptureRequest.TONEMAP_CURVE, brighter())
             } else cc.get(CC.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)?.let {
-                set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, it.clamp(400))
+                set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, it.clamp((100 / sweepShare).toInt()))
             }
         }.build()
         session!!.setRepeatingRequest(request, previewCallback, handler)
     }
 
-    /** About four times brighter, easing into white, then the usual screen curve. */
+    /** Brighter by as much as the frames are darker than a photo, easing into white, then the usual screen curve. */
     private fun brighter(): TonemapCurve {
         val n = minOf(64, cc.get(CC.TONEMAP_MAX_CURVE_POINTS) ?: 64)
         val points = FloatArray(2 * n)
         for (i in 0 until n) {
             val x = (i / (n - 1.0)).pow(2.0)    // Closer together in the shadows, where the curve bends most.
-            val y = 4 * x / (1 + 3 * x)
+            val gain = 1 / sweepShare
+            val y = gain * x / (1 + (gain - 1) * x)
             points[2 * i] = x.toFloat()
             points[2 * i + 1] = (if (y <= 0.0031308) 12.92 * y else 1.055 * y.pow(1 / 2.4) - 0.055).coerceIn(0.0, 1.0).toFloat()
         }
@@ -481,7 +520,7 @@ class ScanCamera(
             set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f)
-            set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+            lightUp()
             trigger?.let { set(CaptureRequest.CONTROL_AF_TRIGGER, it) }
         }.build()
 
@@ -555,10 +594,12 @@ class ScanCamera(
         val lens = r.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
         val wrongLens = mainLens != null && lens != null && lens != mainLens
         if (sweeping) { sweepStep(r, now, wrongLens); return }
+        val crooked = offCounts && (off?.tilt ?: 0f) > TILT_LIMIT
         val message = when {
             phase == Phase.FOCUSING -> "Focusing, hold still"
             phase == Phase.BURST -> "Shooting, hold still"
             wrongLens -> "Phone switched lens. Back up a little"
+            crooked && phase == Phase.IDLE -> "Tilted. Level the phone"
             !moved -> "Move a little"
             phase == Phase.SAVING -> "Saving"
             !steady -> "Hold still"
@@ -573,7 +614,7 @@ class ScanCamera(
                 val exposed = ae == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
                     ae == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED || now - openedAt > 3000
                 if (wrongLens || !exposed || now < pauseUntil || sweepStarting) return
-                if (!manual && !(auto && steady && moved)) return
+                if (!manual && !(auto && steady && moved && !crooked)) return
                 tapped = false
                 if (dirFreeBytes() < MIN_FREE_BYTES) {
                     pauseUntil = now + 3000
@@ -652,13 +693,13 @@ class ScanCamera(
             set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f)
             set(CaptureRequest.SENSOR_EXPOSURE_TIME, time)
             set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity)
-            set(CaptureRequest.FLASH_MODE, flash)
+            if (flash == CameraMetadata.FLASH_MODE_TORCH) lightUp() else set(CaptureRequest.FLASH_MODE, flash)
             set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
         }.build()
 
     private fun shoot(r: TotalCaptureResult) {
         if (exposure == 0L) lockExposure(r)
-        val b = Burst(focusManual, originX, originY, distance)
+        val b = Burst(focusManual, originX, originY, distance, off)
         burst = b
         phase = Phase.BURST
 
@@ -722,7 +763,7 @@ class ScanCamera(
     }
 
     private class Outcome(val problem: String? = null, val sharpness: Double = 0.0, val clipped: Double = 0.0,
-                          val detail: Bitmap? = null)
+                          val detail: Bitmap? = null, val roomy: Boolean = false)
 
     private fun done(b: Burst, o: Outcome) {
         phase = Phase.IDLE
@@ -737,7 +778,7 @@ class ScanCamera(
         stirred = false
         // Pure white loses detail and color. The flash's reflection on a shiny surface is small, so react early.
         if (o.clipped > 0.003) darken()
-        listener.onShot(ArrayList(shots), o.detail!!)
+        listener.onShot(ArrayList(shots), o.detail!!, o.roomy)
     }
 
     // ---- Checking and saving (saver thread) ----
@@ -758,15 +799,18 @@ class ScanCamera(
         val files = JSONArray()
         lit.take(KEEP).forEachIndexed { i, (f, look) -> files.put(write(f, look, "p%03d_lit%d.dng".format(number, i + 1))) }
         // The last flash-off frame shows the room light alone, which the normals step can subtract.
+        var roomy = false
         frames.lastOrNull { !it.lit && it.result.get(CaptureResult.FLASH_STATE) != CameraMetadata.FLASH_STATE_FIRED }?.let {
             val look = look(it.image)
+            roomy = look.brightness > best.brightness * ROOMY
             if (look.brightness > best.brightness * 0.02) files.put(write(it, look, "p%03d_dark.dng".format(number)))
         }
         File(dir, "shots.jsonl").appendText(JSONObject()
             .put("position", number).put("x_cm", b.x).put("y_cm", b.y)
             .put("distance_cm", b.distance ?: JSONObject.NULL)
-            .put("blur_px", blur).put("manual", b.manual).put("frames", files).toString() + "\n")
-        return Outcome(sharpness = best.sharpness, clipped = best.clipped, detail = detail(lit.first().first.image))
+            .put("blur_px", blur).put("manual", b.manual)
+            .put("tilt_deg", b.off?.tilt?.toDouble() ?: JSONObject.NULL).put("twist_deg", b.off?.twist?.toDouble() ?: JSONObject.NULL).put("frames", files).toString() + "\n")
+        return Outcome(sharpness = best.sharpness, clipped = best.clipped, detail = detail(lit.first().first.image), roomy = roomy)
     }
 
     private fun write(f: Frame, look: Look, name: String): JSONObject {
@@ -786,6 +830,7 @@ class ScanCamera(
 
     private fun describeScan(o: JSONObject) {
         fun floats(v: FloatArray?) = JSONArray().also { a -> v?.forEach { a.put(it.toDouble()) } }
+        o.put("torch_level", boost(setup) ?: JSONObject.NULL).put("torch_max", strongest)
         o.put("mode", mode.name).put("height_cm", setup.distance).put("camera", id).put("lens", mainLens ?: JSONObject.NULL)
             .put("width", rawSize.width).put("height", rawSize.height)
             .put("intrinsics", floats(cc.get(CC.LENS_INTRINSIC_CALIBRATION)))

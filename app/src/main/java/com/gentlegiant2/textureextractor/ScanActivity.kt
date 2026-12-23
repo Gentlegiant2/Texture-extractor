@@ -11,6 +11,10 @@ import android.graphics.Paint
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.os.VibrationEffect
@@ -35,7 +39,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTextureListener {
+class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTextureListener, SensorEventListener {
     companion object { const val MODE = "mode" }
 
     private lateinit var setup: ScanSetup
@@ -64,6 +68,12 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     private lateinit var sweepTool: Tool
     private lateinit var autoButton: Button
     private lateinit var shutter: View
+    private val level = Level()
+    private lateinit var levelView: LevelView
+    /** How the phone is turned right now, once the sensor has said. */
+    private val turn = FloatArray(9)
+    private var turnKnown = false
+    private var roomy = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -99,6 +109,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             contentDescription = "Sharpness check of the last shot"
             visibility = View.GONE
         }
+        levelView = LevelView(this)
         val top = LinearLayout(this).apply {
             setPadding(dp(12), dp(8), dp(12), 0)
             addView(iconButton(R.drawable.ic_close, "Close", Ui.GLASS) { finish() }, LinearLayout.LayoutParams(dp(44), dp(44)))
@@ -116,6 +127,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             }
         }.apply {
             addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(levelView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             addView(top, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
             addView(map, FrameLayout.LayoutParams(dp(128), dp(128), Gravity.BOTTOM or Gravity.START)
                 .apply { setMargins(dp(12), 0, 0, dp(12)) })
@@ -193,6 +205,8 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     private fun settle(cm: Double) {
         setup = ScanSetup(setup.mode, cm)
         heightSet = true
+        // The way it is held now is the way to hold it for the rest of the scan.
+        if (turnKnown) level.hold(turn)
         camera?.let {
             it.setup = setup
             it.auto = auto
@@ -224,8 +238,35 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         else status.text = "Camera access is needed. Allow it in Settings > Apps > Texture Extractor > Permissions"
     }
 
-    override fun onResume() { super.onResume(); resumed = true; startCamera() }
-    override fun onPause() { resumed = false; stopCamera(); super.onPause() }
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        level.restarted()
+        val sensors = getSystemService(SensorManager::class.java)
+        sensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)?.let { sensors.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
+        startCamera()
+    }
+
+    override fun onPause() {
+        resumed = false
+        turnKnown = false
+        getSystemService(SensorManager::class.java).unregisterListener(this)
+        stopCamera()
+        super.onPause()
+    }
+
+    override fun onSensorChanged(e: SensorEvent) {
+        SensorManager.getRotationMatrixFromVector(turn, e.values)
+        turnKnown = true
+        val off = level.read(turn)
+        levelView.off = off
+        camera?.let {
+            it.off = off
+            it.offCounts = level.isSet
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
     override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) = startCamera()
     override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {}
@@ -287,7 +328,11 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     /** Distance to the closest shot. It has to overlap by about half, or a new one cannot be joined on. */
     private fun nearest(x: Double, y: Double) = shots.minOf { hypot(x - it.first, y - it.second) }
 
-    override fun onShot(shots: List<Pair<Double, Double>>, detail: Bitmap) = runOnUiThread {
+    override fun onShot(shots: List<Pair<Double, Double>>, detail: Bitmap, roomy: Boolean) = runOnUiThread {
+        // A macro scan has no height to set, so its first shot says how to hold the phone.
+        if (!level.isSet && turnKnown) level.hold(turn)
+        if (roomy && !this.roomy) onProblem("Strong room light")
+        this.roomy = roomy
         getSystemService(Vibrator::class.java).vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
         this.shots = shots
         this.detail.setImageBitmap(detail)
@@ -332,7 +377,11 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         count.text = "${shots.size} ${if (shots.size == 1) "shot" else "shots"}"
         beside.text = "about ${Coverage.RECOMMENDED} recommended"
         progress.progress = min(100, shots.size * 100 / Coverage.RECOMMENDED)
-        hint.text = if (heightSet) c.hint else "Hold the phone as high as you want to scan from, then tap Set height"
+        hint.text = when {
+            !heightSet -> "Hold the phone level and as high as you want to scan from, then tap Set height"
+            roomy -> "The room light is much stronger than the flash, so shine and bumps can't be measured well. Dim it or scan lower"
+            else -> c.hint
+        }
         val away = if (heightSet) "${setup.distance.toInt()} cm away" else "height not set"
         caption.text = "${setup.mode.title}, $away · normals ${c.normals} · resolution ${c.resolution}" +
             if (sweepFrames > 0) "\nSweep saved: $sweepFrames frames, ${map.painted()}% of the area" else ""

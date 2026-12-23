@@ -25,7 +25,22 @@ Camera check (done) -> guided capture (done) -> merge of the whole area (done) -
 roughness and relief from the sweep, room light and glare removed, flat stays flat, sharper color (0.9) -> purple glare fix,
 video-style sweep, photographed surroundings in 3D, seamless tiling (0.10) -> new look and Layers icon, manual crop,
 repeat slider, rotate and blur the surroundings (0.11, works on the phone) -> 3D menu that swipes away,
-seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro names (0.14) -> color settings in the 3D view (0.15)
+seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro names (0.14) -> color settings in the 3D view (0.15) ->
+level guide, far scans in a lit room (0.16)
+
+## Level guide (Level.kt, LevelView.kt)
+A spirit level over the preview, from the game rotation vector. The way to hold the phone is taken at Set height (Macro:
+first shot) and made exactly level or upright when within 15 degrees. Tilted more than 15 degrees, no shot is taken by
+itself. `shots.jsonl` keeps `tilt_deg` and `twist_deg`. `Level` is plain Kotlin and testable off the phone.
+
+## Room light and height
+The flash weakens with the square of the height, the room light does not. A real scan at 40 cm in a lit room had 80-90% of
+its light from the room: shine came out as blobs and relief as streaks. Since 0.16:
+- Above 20 cm the torch is set to its strongest level, if the phone offers levels (`torch_level`, `torch_max` in scan.json).
+- Sweep frames were four times darker than photos. Higher up they get up to the same light, and up to 2.7 ms.
+- The app warns while scanning when a flash-off frame is over 0.55 as bright as a lit one.
+- The merge measures the room's share (`room_light` in merge.json). From 0.5 to 0.75 it fades shine to one value and calms
+  fine relief. Close scans (share about 0.2) are unaffected.
 
 ## To do
 - Tracker: use the gyro to correct for tilt and twist, and log match score and gyro readings during scans to see why

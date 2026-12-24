@@ -34,6 +34,9 @@ class PullSheet(context: Context, private val body: View, private val moved: (In
     private var dragging = false
     private var speed: VelocityTracker? = null
     private var slide: ValueAnimator? = null
+    /** A scrolling part of the panel. While it is scrolled down, swiping it scrolls back instead of pulling the panel. */
+    var scroller: View? = null
+    private var scrolling = false
 
     init {
         orientation = VERTICAL
@@ -42,7 +45,7 @@ class PullSheet(context: Context, private val body: View, private val moved: (In
         tab.isFocusable = true
         tab.contentDescription = "Hide menu"
         tab.setOnClickListener { tuck(!tucked) }
-        addView(tab, LayoutParams(MATCH_PARENT, dp(28)))
+        addView(tab, LayoutParams(MATCH_PARENT, dp(22)))
         addView(body, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = -dp(1) })
         // The tab is drawn last, over the panel's top line.
         setChildrenDrawingOrderEnabled(true)
@@ -97,6 +100,11 @@ class PullSheet(context: Context, private val body: View, private val moved: (In
         downX = e.rawX
         downY = e.rawY
         dragging = false
+        scrolling = scroller?.let {
+            val at = IntArray(2)
+            it.getLocationOnScreen(at)
+            e.rawY >= at[1] && it.canScrollVertically(-1)
+        } == true
         speed?.recycle()
         speed = VelocityTracker.obtain()
         track(e)
@@ -113,7 +121,7 @@ class PullSheet(context: Context, private val body: View, private val moved: (In
     private fun startsDrag(e: MotionEvent): Boolean {
         val dx = e.rawX - downX
         val dy = e.rawY - downY
-        if (abs(dy) <= slop || abs(dy) <= abs(dx) || (dy > 0) == tucked) return false
+        if (scrolling || abs(dy) <= slop || abs(dy) <= abs(dx) || (dy > 0) == tucked) return false
         downY = e.rawY
         from = translationY
         parent.requestDisallowInterceptTouchEvent(true)

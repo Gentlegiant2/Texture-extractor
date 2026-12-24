@@ -1,5 +1,7 @@
 package com.gentlegiant2.textureextractor
 
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -24,32 +26,41 @@ class Part(val name: String, val width: Double, val height: Double)
 
 object Models {
     const val STRIDE = 12
-    val NAMES = listOf("Cube", "Sphere", "Plane", "Vase")
+    val NAMES = listOf("Cube", "Sphere", "Plane", "Vase", "Monkey")
     /** Texture position that marks a vertex as bare, without the scan on it. */
     private const val PLAIN = -10f
 
     /** At 100%, the scan spans this many model units: one side of the cube. */
     const val SPAN = 1.56
 
-    /** aspect: the texture's width over its height. */
-    fun build(index: Int, aspect: Double): Mesh = when (index) {
+    /** aspect: the texture's width over its height. monkey: assets/monkey.mesh, needed for that shape only. */
+    fun build(index: Int, aspect: Double, monkey: () -> ByteArray): Mesh = when (index) {
         0 -> cube()
         1 -> sphere()
         2 -> plane(aspect)
-        else -> vase()
+        3 -> vase()
+        else -> finer(read(monkey()))
     }
+
+    /** The pieces of the monkey's unwrap, as tools/make_monkey.py prints them. */
+    private val MONKEY = listOf(Part("Face", 2.081, 2.363), Part("Head", 2.701, 2.064), Part("Ears", 1.513, 0.841), Part("Eyes", 1.133, 0.527))
 
     private const val BALL = 1.05
     private const val NECK = 0.62
     private const val WALL = 2.75
-    private const val LINING = 0.9
+    /** The vase's inside: down the wall and in across the floor. */
+    private const val LINING = 2.93
+    private const val LINING_WALL = 2.51
+    /** Where the inner floor is, as a part of the height. */
+    private const val FLOOR = 0.14
     private const val FOOT = 0.4
 
     fun parts(index: Int, aspect: Double): List<Part> = when (index) {
         0 -> listOf("Front", "Right", "Back", "Left", "Top", "Bottom").map { Part(it, 2 * HALF, 2 * HALF) }
         1 -> listOf(Part("Sphere", 2 * PI * BALL, PI * BALL))
         2 -> listOf(Part("Plane", SPAN, SPAN / aspect))
-        else -> listOf(Part("Outside", 2 * PI * NECK, WALL), Part("Inside", 2 * PI * NECK, LINING), Part("Base", 2 * PI * NECK, FOOT))
+        3 -> listOf(Part("Outside", 2 * PI * NECK, WALL), Part("Inside", 2 * PI * NECK, LINING), Part("Base", 2 * PI * NECK, FOOT))
+        else -> MONKEY
     }
 
     /** The texture position on a shape that shows the middle of the texture: the front, halfway up. */
@@ -57,7 +68,8 @@ object Models {
         0 -> HALF to HALF
         1 -> PI * BALL to PI * BALL / 2
         2 -> SPAN / 2 to SPAN / aspect / 2
-        else -> PI * NECK to WALL / 2
+        3 -> PI * NECK to WALL / 2
+        else -> MONKEY[0].width / 2 to MONKEY[0].height / 2
     }
 
     /**
@@ -71,6 +83,42 @@ object Models {
         if (copies < (if (tiled) 1 else 2)) return asked
         val count = if (tiled) max(1, copies.roundToInt()) else max(1, (copies / 2).roundToInt()) * 2
         return count / length
+    }
+
+    private fun read(bytes: ByteArray): Mesh {
+        val data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val vertices = FloatArray(data.int * STRIDE)
+        val indices = IntArray(data.int)
+        val ends = IntArray(data.int) { data.int }
+        data.asFloatBuffer().get(vertices)
+        data.position(data.position() + vertices.size * 4)
+        data.asIntBuffer().get(indices)
+        return Mesh(vertices, indices, ends)
+    }
+
+    /** Cuts every triangle into four, so that relief has more points to move. Parts keep their order. */
+    private fun finer(m: Mesh): Mesh {
+        val middles = HashMap<Long, Int>()
+        var count = m.vertices.size / STRIDE
+        // A closed mesh has 1.5 edges for every triangle, cuts add a few.
+        val v = m.vertices.copyOf((count + m.indices.size * 2 / 3) * STRIDE)
+        fun middle(a: Int, b: Int): Int = middles.getOrPut(min(a, b).toLong() shl 32 or max(a, b).toLong()) {
+            for (k in 0 until STRIDE) v[count * STRIDE + k] = (v[a * STRIDE + k] + v[b * STRIDE + k]) / 2
+            count++
+            count - 1
+        }
+        val out = IntArray(m.indices.size * 4)
+        var n = 0
+        for (i in m.indices.indices step 3) {
+            val a = m.indices[i]
+            val b = m.indices[i + 1]
+            val c = m.indices[i + 2]
+            val ab = middle(a, b)
+            val bc = middle(b, c)
+            val ca = middle(c, a)
+            for (q in intArrayOf(a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca)) out[n++] = q
+        }
+        return Mesh(v.copyOf(count * STRIDE), out, IntArray(m.ends.size) { m.ends[it] * 4 })
     }
 
     private class V(val x: Double, val y: Double, val z: Double) {
@@ -178,10 +226,21 @@ object Models {
             return V(r * sin(t), curve(h, b), r * cos(t))
         }
         val around = 2 * PI * NECK
-        val outside = sheet(360, 240, around, WALL) { a, b -> wall(a, b, 0.0) }
-        // The inside runs from the lip down, which keeps it facing the viewer.
-        val inside = sheet(360, 60, around, LINING) { a, b -> wall(a, 1 - 0.45 * b, 0.05 * minOf(1.0, b * 12)) }
-        val base = sheet(120, 12, around, FOOT) { a, b ->
+        // Relief settles down where two sheets meet, so that they stay joined.
+        fun joined(b: Double, within: Double) = (minOf(b, 1 - b) * within).coerceAtMost(1.0)
+        val outside = sheet(360, 240, around, WALL, { _, b -> joined(b, 25.0) }) { a, b -> wall(a, b, 0.0) }
+        // The inside runs from the lip down, which keeps it facing the viewer, and then in across the floor.
+        val lining = sheet(360, 150, around, LINING_WALL, { _, b -> joined(b, 25.0) }) { a, b ->
+            wall(a, 1 - (1 - FLOOR) * b, 0.05 * minOf(1.0, b * 23))
+        }
+        val floor = sheet(360, 16, around, LINING - LINING_WALL, { _, b -> joined(b, 8.0) }) { a, b ->
+            val edge = wall(a, FLOOR, 0.05)
+            V(edge.x * (1 - b), edge.y, edge.z * (1 - b))
+        }
+        // The floor's texture carries on where the wall's ends.
+        for (k in 0 until floor.vertices.size / STRIDE) floor.vertices[k * STRIDE + 11] += LINING_WALL.toFloat()
+        val inside = join(listOf(lining, floor))
+        val base = sheet(120, 12, around, FOOT, { _, b -> joined(b, 8.0) }) { a, b ->
             val t = 2 * PI * (a - 0.5)
             V(0.40 * b * sin(t), -1.15, 0.40 * b * cos(t))
         }

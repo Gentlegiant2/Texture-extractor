@@ -15,6 +15,12 @@ uniform sampler2D uRough;
 uniform float uShine;      // -1 all matte, 0 as measured, 1 much shinier
 uniform int uLook;         // 0 full, 1 clay, 2 normals
 uniform vec3 uLightColor;
+uniform bool uSpot;        // The light is a spotlight, not a far away sun
+uniform vec3 uSpotPos;     // Where it hangs. It points at the middle of the shape.
+uniform vec2 uCone;        // Cosines of the angles where its light ends and where it is at full strength
+uniform float uSpotFall;   // The squared distance at which the spotlight is as strong as uLightColor
+uniform float uSoftLight;  // 0 a hard light, 0.5 a very soft one
+uniform float uAmbient;    // Strength of the light from all around
 uniform bool uRoom;        // False: the plain light. True: a photographed surrounding (tools/make_env.cpp).
 uniform highp sampler2D uEnv;
 uniform mat3 uEnvTurn;     // From the world's directions to the picture's
@@ -91,22 +97,31 @@ void main() {
     if (uLook == 2) { oColor = vec4(normalize(map) * 0.5 + 0.5, 1.0); return; }
     vec3 albedo = uLook == 1 || bare ? vec3(0.3) : pow(tuned(uv, dx, dy), vec3(2.2));
 
-    vec3 V = normalize(uEye - vPosition), L = normalize(uLight), H = normalize(V + L);
-    float nl = max(dot(n, L), 0.0) * smoothstep(-0.05, 0.15, dot(N, L));
+    vec3 V = normalize(uEye - vPosition), L, power = uLightColor;
+    if (uSpot) {
+        vec3 to = uSpotPos - vPosition;
+        L = normalize(to);
+        power *= smoothstep(uCone.x, uCone.y, dot(L, normalize(uSpotPos))) * uSpotFall / dot(to, to);
+    } else L = normalize(uLight);
+    vec3 H = normalize(V + L);
+    // A soft light is a big one: it reaches past where the surface turns away, and its highlight spreads.
+    float facing = dot(n, L), above = smoothstep(-0.05 - uSoftLight, 0.15, dot(N, L));
+    float nl = max(facing, 0.0) * above;
+    float wrapped = max((facing + uSoftLight) / (1.0 + uSoftLight), 0.0) * above;
     float nv = max(dot(n, V), 0.02), nh = max(dot(n, H), 0.0), vh = max(dot(V, H), 0.0);
-    float a = rough * rough, a2 = a * a;
+    float a = min(rough * rough + uSoftLight * 0.5, 1.0), a2 = a * a;
     float d = nh * nh * (a2 - 1.0) + 1.0;
     float D = a2 / (PI * d * d);
     float k = (rough + 1.0) * (rough + 1.0) / 8.0;
     float G = 1.0 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
     float F = 0.04 + 0.96 * pow(1.0 - vh, 5.0);
-    vec3 color = (albedo * (1.0 - F) / PI + D * G * F / 4.0) * nl * uLightColor;
+    vec3 color = (albedo * (1.0 - F) / PI * wrapped + D * G * F / 4.0 * nl) * power;
 
     if (uRoom) {
-        color += albedo * matte(n) + around(reflect(-V, n), rough) * mirrored(nv, rough);
+        color += (albedo * matte(n) + around(reflect(-V, n), rough) * mirrored(nv, rough)) * uAmbient;
     } else {
         float Fv = 0.04 + (max(1.0 - rough, 0.04) - 0.04) * pow(1.0 - nv, 5.0);
-        color += albedo * sky(n, 1.0) * 0.6 + sky(reflect(-V, n), rough) * Fv;
+        color += (albedo * sky(n, 1.0) * 0.6 + sky(reflect(-V, n), rough) * Fv) * uAmbient;
     }
     color = color * (2.51 * color + 0.03) / (color * (2.43 * color + 0.59) + 0.14);
     oColor = vec4(pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);

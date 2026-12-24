@@ -4,6 +4,7 @@ in vec3 vDir;
 uniform highp sampler2D uEnv;
 uniform mat3 uEnvTurn;
 uniform float uSoft;     // 0 as sharp as the picture is, 1 fully out of focus
+uniform float uDim;      // Darkened together with the light from all around
 out vec4 oColor;
 
 // One level of the picture, smoothed over 4 x 4 pixels, so that enlarging it shows no grid.
@@ -29,7 +30,7 @@ void main() {
     vec2 t = vec2(atan(d.x, -d.z) / 6.2831853 + 0.5, acos(clamp(d.y, -1.0, 1.0)) / 3.14159265);
     float level = uSoft * 5.0;
     int sharper = int(floor(level));
-    vec3 c = mix(smoothed(t, sharper), smoothed(t, min(sharper + 1, 5)), level - float(sharper)) * 0.8;
+    vec3 c = mix(smoothed(t, sharper), smoothed(t, min(sharper + 1, 5)), level - float(sharper)) * 0.8 * uDim;
     c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
     // A trace of noise hides the steps in smooth gradients.
     float noise = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;

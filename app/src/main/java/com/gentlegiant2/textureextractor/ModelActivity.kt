@@ -21,6 +21,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import java.io.File
 import java.nio.ByteBuffer
@@ -48,14 +49,50 @@ class ModelActivity : Activity() {
         /** Intent flag: show the seamless tile. */
         const val TILED = "tiled"
         private const val PLANE = 2
+        private const val MONKEY = 4
+
+        /** The angle a shape is first seen from, in degrees down and right. */
+        private fun view(shape: Int) = when (shape) {
+            PLANE -> 15f to -28f    // It has only one side to look at, so that side starts towards the light.
+            MONKEY -> 8f to -25f    // Facing the viewer.
+            else -> 25f to 35f
+        }
         private const val SCENE = "scene"
         /** Degrees two fingers must turn before the shape follows. */
         private const val TWIST = 9f
         private const val SOFT = "background_blur"
+        private const val LAMP = "lamp"
+        /** How tall the menu's pages are, in dp. Longer ones scroll. */
+        private const val PAGE = 208
+        /** How far each shape's front is from its middle, in the order of Models.NAMES. */
+        private val DEPTHS = floatArrayOf(0.78f, 1.05f, 0f, 0.7f, 0.7f)
         private const val MAKING = "Making the seamless tile…"
         private const val PREPARING = "Preparing the maps…"
         /** The surroundings in assets/env, after the built in plain light. */
         private val SCENES = listOf("plain", "studio", "park", "sunset", "warehouse")
+    }
+
+    /**
+     * The light, as set in the Lighting tab: percentages, but size is the spotlight's cone in degrees less 5 and
+     * distance a place on its slider. The spotlight keeps its own, darker surroundings.
+     */
+    private data class Lamp(val spot: Boolean = false, val brightness: Int = 100, val warmth: Int = 0, val hardness: Int = 100,
+                            val size: Int = 25, val distance: Int = 40, val sunAmbient: Int = 100, val spotAmbient: Int = 35) {
+        val ambient get() = if (spot) spotAmbient else sunAmbient
+
+        fun withAmbient(v: Int) = if (spot) copy(spotAmbient = v) else copy(sunAmbient = v)
+
+        fun text() = listOf(if (spot) 1 else 0, brightness, warmth, hardness, size, distance, sunAmbient, spotAmbient).joinToString(",")
+
+        companion object {
+            fun of(text: String?): Lamp {
+                val v = text?.split(",")?.mapNotNull { it.toIntOrNull() }
+                return if (v == null || v.size != 8) Lamp() else Lamp(v[0] == 1, v[1], v[2], v[3], v[4], v[5], v[6], v[7])
+            }
+
+            /** From the middle of the shape, in model units. */
+            fun far(distance: Int) = 2f * 4f.pow(distance / 100f)
+        }
     }
 
     /** A photographed surrounding, as tools/make_env.cpp writes it. */
@@ -144,6 +181,7 @@ class ModelActivity : Activity() {
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         scene = prefs.getInt(SCENE, 0).coerceIn(0, SCENES.size - 1)
         renderer.soft = prefs.getInt(SOFT, 35) / 100f
+        renderer.lamp = Lamp.of(prefs.getString(LAMP, null))
         shape = savedInstanceState?.getInt("shape") ?: 1
         seamless = savedInstanceState?.getBoolean("seamless") ?: intent.getBooleanExtra(TILED, false)
         dir = File(intent.getStringExtra(ResultActivity.DIR)!!)
@@ -217,15 +255,14 @@ class ModelActivity : Activity() {
         }
 
         val shapes = Segmented(this, Models.NAMES, bright = true, fill = Ui.GLASS, height = 36, round = 22) { i ->
-            // The plane has only one side to look at, so start with that side towards the light.
-            if ((i == PLANE) != (shape == PLANE)) if (i == PLANE) renderer.face(15f, -28f) else renderer.face(25f, 35f)
+            if (view(i) != view(shape)) view(i).let { renderer.face(it.first, it.second) }
             shape = i
             renderer.recenter()
             showParts(0)
             rebuild()
         }
         shapes.selected = shape
-        if (shape == PLANE) renderer.face(15f, -28f)
+        view(shape).let { renderer.face(it.first, it.second) }
         val overlay = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(8), dp(12), 0)
@@ -236,9 +273,12 @@ class ModelActivity : Activity() {
         val material = materialPane()
         val lighting = lightingPane()
         val pages = listOf(material, lighting, colorPane(), uvPane())
-        val panes = FrameLayout(this).apply {
-            // Hidden ones are still measured, so that switching does not resize the 3D view.
-            for (page in pages) addView(page)
+        val panes = FrameLayout(this).apply { for (page in pages) addView(page) }
+        // Always the same height, so that switching tabs does not move the 3D view.
+        val scroll = ScrollView(this).apply {
+            isScrollbarFadingEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(panes, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         val tabs = LinearLayout(this)
         val tabViews = ArrayList<Pair<TextView, View>>()
@@ -248,7 +288,8 @@ class ModelActivity : Activity() {
                 t.first.isSelected = i == tab
                 t.second.visibility = if (i == tab) View.VISIBLE else View.INVISIBLE
             }
-            for ((i, page) in pages.withIndex()) page.visibility = if (i == tab) View.VISIBLE else View.INVISIBLE
+            for ((i, page) in pages.withIndex()) page.visibility = if (i == tab) View.VISIBLE else View.GONE
+            scroll.scrollTo(0, 0)
         }
         for ((i, name) in listOf("Material", "Lighting", "Color", "UV").withIndex()) {
             val text = label(name, 14f, medium = true).apply { gravity = Gravity.CENTER }
@@ -259,7 +300,7 @@ class ModelActivity : Activity() {
                 background = pressable(null, dp(8))
                 isClickable = true
                 isFocusable = true
-                addView(text, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)))
+                addView(text, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)))
                 addView(line, LinearLayout.LayoutParams(MATCH_PARENT, dp(2)))
                 setOnClickListener { choose(i) }
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(24) })
@@ -270,10 +311,11 @@ class ModelActivity : Activity() {
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Ui.SURFACE)
-            setPadding(dp(20), 0, dp(20), dp(12))
+            setPadding(dp(20), 0, dp(20), dp(8))
             addView(tabs)
             addView(View(context).apply { setBackgroundColor(Ui.RAISED) }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1)))
-            addView(panes, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
+            val tall = min(dp(PAGE), (resources.displayMetrics.heightPixels * 0.3f).toInt())
+            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, tall).apply { topMargin = dp(8) })
             clearOfBars(top = false)
         }
         pull = PullSheet(this, sheet) { covered ->
@@ -283,6 +325,7 @@ class ModelActivity : Activity() {
             note.translationY = -max(covered, bar).toFloat()
             surface.requestRender()
         }
+        pull.scroller = scroll
         pull.tuck(savedInstanceState?.getBoolean("tucked") ?: false, animate = false)
         setContentView(FrameLayout(this).apply {
             setBackgroundColor(Ui.BG)
@@ -325,22 +368,21 @@ class ModelActivity : Activity() {
             renderer.zoom = size(it).toFloat()
             uv.zoom = size(it)
             surface.requestRender()
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        }.oneLine(84, 46), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
         // Relief at 100% and shine in the middle are what was measured.
-        addView(Slider(context, "Relief", 300, 100, { "$it%" }) { renderer.depth = it / 100f; surface.requestRender() },
-            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        addView(Slider(context, "Relief", 300, 100, { "$it%" }) { renderer.depth = it / 100f; surface.requestRender() }.oneLine(84, 46))
         // Kept with the scan. The maps are made again when the finger lifts.
         val smoothing = Slider(context, "Smoothing", 100, Smooth.amount(dir), { if (it == 0) "Off" else "$it%" }) {}
         smoothing.released = { if (it != Smooth.amount(dir)) { Smooth.set(dir, it); load() } }
-        addView(smoothing, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
-        addView(Slider(context, "Shine", 100, 50, { if (it == 50) "As scanned" else "%+d".format(it * 2 - 100) }) {
+        addView(smoothing.oneLine(84, 46))
+        addView(Slider(context, "Shine", 100, 50, { if (it == 50) "0" else "%+d".format(it * 2 - 100) }) {
             renderer.shine = (it - 50) / 50f
             surface.requestRender()
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        }.oneLine(84, 46))
         addView(Segmented(context, listOf("Textured", "Clay", "Normals")) {
             renderer.look = it
             surface.requestRender()
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14) })
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
     }
 
     /** The same setting as the Seamless button on the scan's screen. */
@@ -371,16 +413,26 @@ class ModelActivity : Activity() {
         setting("Warmth", -100, colors.warmth) { colors.copy(warmth = it) }
         setting("Sharpness", 0, colors.sharpness) { colors.copy(sharpness = it) }
         addView(pill("Reset", Ui.RAISED, Ui.TEXT, 36, 18, 13f) { for ((slider, rest) in sliders) slider.progress = rest },
-            LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)).apply { topMargin = dp(10); gravity = Gravity.END })
+            LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)).apply { topMargin = dp(6); gravity = Gravity.END })
     }
 
     private fun uvPane() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         uvRow = LinearLayout(context)
-        addView(HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(uvRow)
-        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(34)))
+        addView(LinearLayout(context).apply {
+            addView(HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(uvRow)
+            }, LinearLayout.LayoutParams(0, dp(34), 1f))
+            addView(pill("Reset", Ui.RAISED, Ui.TEXT, 34, 17, 13f) {
+                layouts = layouts.mapIndexed { i, was -> if (i != shape) was else was.mapIndexed { k, place ->
+                    if (uv.chosen < 0 || uv.chosen == k) Place() else place
+                } }
+                renderer.layouts = layouts
+                uv.edit(shape, layouts[shape])
+                surface.requestRender()
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(34)).apply { leftMargin = dp(6) })
+        })
         uv = UvView(context, { markPart() }) { places ->
             layouts = layouts.mapIndexed { i, was -> if (i == shape) places else was }
             renderer.layouts = layouts
@@ -389,19 +441,7 @@ class ModelActivity : Activity() {
         uv.tint(colors)
         // Once one finger is on the editor, the other may land outside it.
         isMotionEventSplittingEnabled = false
-        addView(uv, LinearLayout.LayoutParams(MATCH_PARENT, dp(230)).apply { topMargin = dp(10) })
-        addView(LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(label("Drag points or the part · two fingers size and turn", 12f, Ui.DIM), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(pill("Reset", Ui.RAISED, Ui.TEXT, 36, 18, 13f) {
-                layouts = layouts.mapIndexed { i, was -> if (i != shape) was else was.mapIndexed { k, place ->
-                    if (uv.chosen < 0 || uv.chosen == k) Place() else place
-                } }
-                renderer.layouts = layouts
-                uv.edit(shape, layouts[shape])
-                surface.requestRender()
-            }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)))
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        addView(uv, LinearLayout.LayoutParams(MATCH_PARENT, dp(PAGE - 42)).apply { topMargin = dp(8) })
     }
 
     /** Lists the shape's parts, and All when there is more than one, and picks one to edit. */
@@ -438,13 +478,13 @@ class ModelActivity : Activity() {
             for ((i, name) in SCENES.withIndex()) {
                 val picture = ImageView(context).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
-                    roundCorners(dp(26))
+                    roundCorners(dp(20))
                     if (i == 0) background = GradientDrawable().apply {
                         gradientType = GradientDrawable.RADIAL_GRADIENT
                         colors = intArrayOf(0xff8a93a3.toInt(), 0xff23262c.toInt())
-                        gradientRadius = dp(40).toFloat()
+                        gradientRadius = dp(30).toFloat()
                         setGradientCenter(0.35f, 0.3f)
-                        cornerRadius = dp(26).toFloat()
+                        cornerRadius = dp(20).toFloat()
                     }
                 }
                 val caption = label(name.replaceFirstChar { it.uppercase() }, 11f, Ui.DIM, medium = true).apply { gravity = Gravity.CENTER }
@@ -455,8 +495,8 @@ class ModelActivity : Activity() {
                     background = pressable(null, dp(12))
                     isClickable = true
                     isFocusable = true
-                    addView(picture, LinearLayout.LayoutParams(dp(52), dp(52)))
-                    addView(caption, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+                    addView(picture, LinearLayout.LayoutParams(dp(40), dp(40)))
+                    addView(caption, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(2) })
                     setOnClickListener {
                         if (scene == i) return@setOnClickListener
                         scene = i
@@ -468,25 +508,61 @@ class ModelActivity : Activity() {
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             }
         })
-        turnSlider = Slider(context, "Rotate surroundings", 360, 0, { "$it°" }) {
+        val spotOnly = ArrayList<View>()
+        val sliders = ArrayList<Pair<Slider, (Lamp) -> Int>>()    // Each with where it stands for a given light.
+        fun change(next: Lamp) {
+            renderer.lamp = next
+            getSharedPreferences("settings", MODE_PRIVATE).edit().putString(LAMP, next.text()).apply()
+            surface.requestRender()
+        }
+        fun show() {
+            val now = renderer.lamp
+            for ((slider, of) in sliders) slider.progress = of(now)
+            for (view in spotOnly) view.visibility = if (now.spot) View.VISIBLE else View.GONE
+        }
+        fun setting(name: String, most: Int, of: (Lamp) -> Int, shown: (Int) -> String, set: (Lamp, Int) -> Lamp): Slider {
+            val slider = Slider(context, name, most, of(renderer.lamp), shown) { change(set(renderer.lamp, it)) }.oneLine(84, 46)
+            sliders += slider to of
+            addView(slider)
+            return slider
+        }
+        addView(LinearLayout(context).apply {
+            val kind = Segmented(context, listOf("Sun", "Spotlight"), height = 34) {
+                change(renderer.lamp.copy(spot = it == 1))
+                show()
+            }
+            kind.selected = if (renderer.lamp.spot) 1 else 0
+            addView(kind, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            val drag = Segmented(context, listOf("Turn model", "Move light"), height = 34) { moveLight = it == 1 }
+            drag.selected = if (moveLight) 1 else 0
+            addView(drag, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.3f).apply { leftMargin = dp(8) })
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6); bottomMargin = dp(2) })
+        spotOnly += setting("Spot size", 115, { it.size }, { "${it + 5}°" }) { lamp, v -> lamp.copy(size = v) }
+        spotOnly += setting("Distance", 100, { it.distance }, { "%.0f%%".format(100 * Lamp.far(it) / Lamp.far(Lamp().distance)) }) { lamp, v ->
+            lamp.copy(distance = v)
+        }
+        setting("Hardness", 100, { it.hardness }, { "$it%" }) { lamp, v -> lamp.copy(hardness = v) }
+        setting("Brightness", 300, { it.brightness }, { "$it%" }) { lamp, v -> lamp.copy(brightness = v) }
+        setting("Warmth", 200, { it.warmth + 100 }, { "%+d".format(it - 100) }) { lamp, v -> lamp.copy(warmth = v - 100) }
+        setting("Ambient", 200, { it.ambient }, { "$it%" }) { lamp, v -> lamp.withAmbient(v) }
+        turnSlider = Slider(context, "Rotate", 360, 0, { "$it°" }) {
             if (!syncing) {
                 renderer.turnAround = (it * PI / 180).toFloat()
                 surface.requestRender()
             }
-        }
-        addView(turnSlider, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
-        blurSlider = Slider(context, "Background blur", 100, (renderer.soft * 100).roundToInt(), { "$it%" }) {
+        }.oneLine(84, 46)
+        addView(turnSlider)
+        blurSlider = Slider(context, "Blur", 100, (renderer.soft * 100).roundToInt(), { "$it%" }) {
             renderer.soft = it / 100f
             getSharedPreferences("settings", MODE_PRIVATE).edit().putInt(SOFT, it).apply()
             surface.requestRender()
-        }
-        addView(blurSlider, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
-        addView(LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(label("One finger moves", 13f, Ui.DIM), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(Segmented(context, listOf("Object", "Light"), height = 36) { moveLight = it == 1 },
-                LinearLayout.LayoutParams(dp(180), WRAP_CONTENT))
-        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
+        }.oneLine(84, 46)
+        addView(blurSlider)
+        addView(pill("Reset light", Ui.RAISED, Ui.TEXT, 36, 18, 13f) {
+            change(Lamp(spot = renderer.lamp.spot))
+            show()
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, dp(36)).apply { topMargin = dp(6); gravity = Gravity.END })
+        show()
         // Small pictures of the places.
         thread {
             for (i in 1 until SCENES.size) {
@@ -609,7 +685,7 @@ class ModelActivity : Activity() {
         val id = ++building
         val index = shape
         thread {
-            val mesh = Models.build(index, m.aspect)
+            val mesh = Models.build(index, m.aspect) { assets.open("monkey.mesh").use { it.readBytes() } }
             runOnUiThread {
                 if (id != building) return@runOnUiThread
                 uv.setPicture(m.preview, m.aspect, m.span, m.tiled)
@@ -655,6 +731,7 @@ class ModelActivity : Activity() {
         @Volatile var turnAround = 0f
         /** How far out of focus the background is, 0 to 1. */
         @Volatile var soft = 0.35f
+        @Volatile var lamp = Lamp()
         /** How far up the middle of the view is moved, as a part of its height, to clear the menu. */
         @Volatile var raise = 0f
         private var hasMaps = false
@@ -720,9 +797,9 @@ class ModelActivity : Activity() {
 
         @Synchronized fun recenter() { panX = 0f; panY = 0f }
 
-        /** In a surrounding, dragging the light turns everything around the shape. */
+        /** In a surrounding, dragging the sun turns everything around the shape. A spotlight moves by itself. */
         @Synchronized fun aimLight(dx: Float, dy: Float) {
-            if (room != null) { turnAround -= dx; return }
+            if (room != null && !lamp.spot) { turnAround -= dx; return }
             lightX = (lightX + dx).coerceIn(-1.5f, 1.5f)
             lightY = (lightY - dy).coerceIn(-1.5f, 1.5f)
         }
@@ -865,6 +942,7 @@ class ModelActivity : Activity() {
             // Fit the shape to the narrower side of the screen.
             val fov = if (aspect >= 1) 40.0 else Math.toDegrees(2 * atan(tan(Math.toRadians(20.0)) / aspect))
             val around: Surrounding?
+            val lamp = this.lamp
             val turned = FloatArray(9)
             val spin = FloatArray(9)
             val light = FloatArray(3)
@@ -879,7 +957,7 @@ class ModelActivity : Activity() {
                 val c = cos(yaw)
                 val s = sin(yaw)
                 floatArrayOf(c, 0f, -s, 0f, 1f, 0f, s, 0f, c).copyInto(spin)
-                if (around != null) {
+                if (around != null && !lamp.spot) {
                     val sun = around.sun
                     floatArrayOf(c * sun[0] - s * sun[2], sun[1], s * sun[0] + c * sun[2]).copyInto(light)
                 } else floatArrayOf(sin(lightX), sin(lightY), max(0.05f, cos(lightX) * cos(lightY))).copyInto(light)
@@ -896,6 +974,7 @@ class ModelActivity : Activity() {
                 glUniformMatrix3fv(glGetUniformLocation(sky, "uEnvTurn"), 1, false, spin, 0)
                 glUniform1i(glGetUniformLocation(sky, "uEnv"), 4)
                 glUniform1f(glGetUniformLocation(sky, "uSoft"), soft)
+                glUniform1f(glGetUniformLocation(sky, "uDim"), min(1f, lamp.ambient / 100f))
                 glDrawArrays(GL_TRIANGLES, 0, 3)
                 glEnable(GL_DEPTH_TEST)
             }
@@ -911,7 +990,22 @@ class ModelActivity : Activity() {
             glUniformMatrix4fv(at("uViewProjection"), 1, false, both, 0)
             glUniformMatrix3fv(at("uTurn"), 1, false, turned, 0)
             glUniform3fv(at("uLight"), 1, light, 0)
-            glUniform3fv(at("uLightColor"), 1, around?.sunColor ?: floatArrayOf(2.7f, 2.6f, 2.45f), 0)
+            val key = (if (lamp.spot) null else around?.sunColor) ?: floatArrayOf(2.7f, 2.6f, 2.45f)
+            val strength = lamp.brightness / 100f
+            val warm = lamp.warmth / 100f
+            glUniform3f(at("uLightColor"), key[0] * strength * (1 + 0.35f * warm), key[1] * strength * (1 + 0.03f * warm),
+                key[2] * strength * (1 - 0.45f * warm))
+            val hard = lamp.hardness / 100f
+            val far = Lamp.far(lamp.distance)
+            val reach = far / max(0.001f, sqrt(light[0] * light[0] + light[1] * light[1] + light[2] * light[2]))
+            val half = Math.toRadians((lamp.size + 5) / 2.0).toFloat()
+            val front = far - DEPTHS[shape]
+            glUniform1i(at("uSpot"), if (lamp.spot) 1 else 0)
+            glUniform3f(at("uSpotPos"), light[0] * reach, light[1] * reach, light[2] * reach)
+            glUniform2f(at("uCone"), cos(half), cos(half * (0.1f + 0.88f * hard)))
+            glUniform1f(at("uSpotFall"), front * front)
+            glUniform1f(at("uSoftLight"), (1 - hard) * 0.5f)
+            glUniform1f(at("uAmbient"), lamp.ambient / 100f)
             glUniform1i(at("uRoom"), if (around != null) 1 else 0)
             glUniformMatrix3fv(at("uEnvTurn"), 1, false, spin, 0)
             if (around != null) glUniform3fv(at("uSH"), 9, around.matte, 0)

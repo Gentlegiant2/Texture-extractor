@@ -249,16 +249,16 @@ class Slider(context: Context, name: String, top: Int, start: Int, private val s
     }
 
     /** Puts name, track and value side by side, for a long list of settings. */
-    fun oneLine(): Slider {
+    fun oneLine(nameWidth: Int = 78, valueWidth: Int = 34): Slider {
         removeAllViews()
         for (v in listOf(title, value)) (v.parent as ViewGroup).removeView(v)
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         value.gravity = Gravity.END
-        addView(title, LayoutParams(dp(78), WRAP_CONTENT))
-        bar.setPadding(dp(11), dp(10), dp(11), dp(10))
+        addView(title, LayoutParams(dp(nameWidth), WRAP_CONTENT))
+        bar.setPadding(dp(11), dp(7), dp(11), dp(7))
         addView(bar, LayoutParams(0, WRAP_CONTENT, 1f))
-        addView(value, LayoutParams(dp(34), WRAP_CONTENT))
+        addView(value, LayoutParams(dp(valueWidth), WRAP_CONTENT))
         return this
     }
 

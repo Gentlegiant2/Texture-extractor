@@ -230,13 +230,22 @@ from the front of each shape (`Models.center`). A seamless tile is wider than th
 until less than one fits; joins are at the back. The viewer loads at most 4096 px, so very large sizes look soft.
 Surroundings can be turned and the background blurred (`uSoft` in `sky.frag`). The HDRIs are small, so even 0% is soft.
 
+Shapes: cube, sphere, plane, vase (closed inside, floor included) and Suzanne. `assets/monkey.mesh` is made by
+`tools/make_monkey.py` (Blender 5.0 module) from the CC0 Suzanne in Khronos glTF-Sample-Assets, unwrapped again for even
+texture size into Face, Head, Ears and Eyes, with the eye sockets closed. `Models.build` splits its triangles once more.
+The part sizes in `Models.kt` must match what the script prints.
+
+The Lighting tab has Sun (far away) or Spotlight (`uSpot`: a cone aimed at the shape's middle, size, distance), and for
+both hardness (soft light wraps round and widens highlights), brightness, warmth and ambient (kept apart for the two;
+it dims the background too). Kept in the `lamp` preference. At the defaults the sun renders as before this existed.
+
 The menu is a `PullSheet` lying over the full screen 3D view: swipe it down to leave only its tab. Its handle is as wide
 as the menu while up, and nothing fades. `Renderer.raise` moves the
-shape up to stay clear of it. Seamless On/Off, at the top of Material, is the same stored setting as the result screen's button.
+shape up to stay clear of it. Its pages have one fixed, low height (`PAGE`) and scroll; the owner wants the menu small. Seamless On/Off, at the top of Material, is the same stored setting as the result screen's button.
 
 ## UV editor (UvMap.kt, UvView.kt)
 The 3D menu's UV tab shows the texture with the outlines of the shape's parts (`Models.parts`: six cube faces, the vase's
-outside, inside and base, one each for sphere and plane). A part is moved, resized and turned as a whole, and its corners
+outside, inside and base, the monkey's four pieces, one each for sphere and plane). A part is moved, resized and turned as a whole, and its corners
 (or a side, both of its corners) can be dragged anywhere (the owner asked for this). `Place` per part, kept per scan in
 `uv.json`; offsets are in scan widths, so they survive Seamless on/off, and `warp` is each corner's drag as parts of the
 outline's own width and height. `UvMap.matrix` gives the one bilinear transform that both the vertex shader and the editor

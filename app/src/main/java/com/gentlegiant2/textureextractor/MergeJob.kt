@@ -36,7 +36,7 @@ object MergeJob {
     const val HEIGHT = "height.r16"
     private const val MAX_POSITIONS = 40
     /** Raise this when merging improves, so older results are redone when opened. */
-    private const val ENGINE = 10
+    private const val ENGINE = 11
     /** A file of this name in a scan means the "New method" switch is off for it. */
     private const val OLD_METHOD = "old_method"
     /** What a merge makes that depends on the method. The color picture hardly does, so it stays where it is. */

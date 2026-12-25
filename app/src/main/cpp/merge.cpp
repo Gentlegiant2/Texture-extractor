@@ -512,6 +512,7 @@ struct Merger::Impl {
     // How far the light can be trusted to show the surface: 1 when the flash does most of the lighting, 0 when the room
     // light drowns it. Shine and fine relief are calmed down with it, or they would be noise.
     float flashTrust = 1;
+    float agree = 0;                    // How alike the relief from two halves of the photos is (correlation).
     double focalHalf = 1414;
     double refDistanceMm = 150;
     bool newMethod = true;
@@ -1332,6 +1333,59 @@ struct Merger::Impl {
         });
     }
 
+    // Real relief comes out the same whichever photos are used; noise, glare and light errors do not. So the slopes are
+    // measured again from each half of the positions and compared, for shapes of about 4 to 64 half pixels. Returns the
+    // correlation: about 0.5 and more where there is relief to see, under 0.3 on flat surfaces.
+    float agreement(const std::vector<int>& used, const std::vector<Pose>& pose, const Mat& toPlane) {
+        std::vector<int> positions;
+        for (int i : used) positions.push_back(frames[i].position);
+        std::sort(positions.begin(), positions.end());
+        positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+        if (positions.size() < 4) return 0;
+        const int W = CW / 4, H = CH / 4;       // Quarter size is plenty for these shapes, and saves memory.
+        const Img keep = evenLight;
+        Img part[2][2], both(W, H, 1);
+        for (int half = 0; half < 2; half++) {
+            std::vector<int> some;
+            for (int i : used) if ((std::lower_bound(positions.begin(), positions.end(), frames[i].position) - positions.begin()) % 2 == half) some.push_back(i);
+            Img gx, gy;
+            shading(some, pose, toPlane, gx, gy);
+            for (Img& v : part[half]) v = Img(W, H);
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                float a = 0, b = 0;
+                for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+                    const float p = gx.at(4 * x + i, 4 * y + j), q = gy.at(4 * x + i, 4 * y + j);
+                    if (p == 0 && q == 0) both.at(x, y) = 0;    // Nothing measured here.
+                    a += p; b += q;
+                }
+                part[half][0].at(x, y) = a / 16; part[half][1].at(x, y) = b / 16;
+            }
+        }
+        evenLight = keep;
+        const Img inside = box(both, 4);
+        double ab = 0, aa = 0, bb = 0;
+        long count = 0;
+        for (int c = 0; c < 2; c++) {
+            Img band[2];
+            for (int half = 0; half < 2; half++) {
+                Img& v = part[half][c];
+                const Img low = box(box(box(v, 1), 1), 1), wide = box(box(box(v, 16), 16), 16);
+                band[half] = Img(W, H);
+                for (size_t i = 0; i < v.d.size(); i++) band[half].d[i] = low.d[i] - wide.d[i];
+                v = Img();
+            }
+            for (size_t i = 0; i < inside.d.size(); i++) if (inside.d[i] > 0.97f) {
+                const double a = band[0].d[i], b = band[1].d[i];
+                ab += a * b; aa += a * a; bb += b * b; count++;
+            }
+        }
+        const float r = count > 2000 ? (float)(ab / std::sqrt(aa * bb + 1e-20)) : 0;
+#ifdef MERGE_LOG
+        printf("photo halves agree %.2f over %.2f of the picture\n", r, count / (2.0 * W * H));
+#endif
+        return r;
+    }
+
     // Finds the height map that best agrees with the fine slopes and the broad heights together.
     static Img integrate(const Img& gx, const Img& gy, const Img& broad, const Img& sure) {
         struct Level { Img gx, gy, b, s; };
@@ -1422,6 +1476,7 @@ struct Merger::Impl {
             rough = Img(CW / 2, CH / 2, 0.8f);
             if (!flash) stats.roughness = 0.8;
         }
+        agree = views.size() >= 3 && flash && swept() ? agreement(used, pose, toPlane) : 0;
         // Smoothed twice, so the correction itself adds no noise to the picture.
         evenLight = box(box(evenLight, 2), 2);
     }
@@ -3293,19 +3348,28 @@ struct Merger::Impl {
         std::vector<double> share;
         fineRelief(toPlane, known, share, fine);
         const Img all = broadShape(used, pose, toPlane);
+        // The sweep overrules the photos where it can judge their slopes. When it confirms next to nothing although two
+        // halves of the photos see the same shapes, it is the sweep that could not judge (the sharp color changes of a
+        // painting do that), and the photos stand.
+        const float trust = std::clamp((agree - 0.4f) / 0.12f, 0.f, 1.f) * std::clamp((0.4f - (float)std::max(share[0], share[1])) / 0.3f, 0.f, 1.f);
+#ifdef MERGE_LOG
+        printf("relief from the photos %.2f\n", trust);
+#endif
         relief = Img(CW, CH);
         const float calm = newMethod ? flashTrust : std::max(0.2f, flashTrust);    // Parallax is plain geometry and needs no calming.
         parallel(CH, 64, [&](int y) {
             for (int x = 0; x < CW; x++)
-                relief.at(x, y) = all.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f) + calm * (2 * fine.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f) +
-                    (float)share[0] * part[0].at(x, y) + (float)share[1] * part[1].at(x, y));
+            {
+                const float judged = 2 * fine.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f) + (float)share[0] * part[0].at(x, y) + (float)share[1] * part[1].at(x, y);
+                relief.at(x, y) = all.bilinear(x / 2.f - 0.25f, y / 2.f - 0.25f) + calm * (judged + trust * (part[0].at(x, y) + part[1].at(x, y) - judged));
+            }
         });
         // Bumps spread the glare. Now that they are known, what is left is the roughness itself.
         slopes(relief, slopeX, slopeY);
         evenColor(toPlane);
         shine(toPlane);
         slopeX = Img(); slopeY = Img();
-        cleanColor(toPlane, (float)share[0]);
+        cleanColor(toPlane, (float)share[0] + trust * std::max(0.f, 1 - (float)share[0]));
         return true;
     }
 

@@ -30,6 +30,7 @@ level guide, far scans in a lit room (0.16) -> New method and AI normals switche
 shape from the shots' angles in a lit room, AI normals build on it, sturdier tracking ->
 roughness from look-alike spots, Grain detail switch, scans from up to 2 m ->
 Export material: Blender, Maya, Unity, glTF, MaterialX -> Flash on/off switch, less light on glossy surfaces ->
+the sweep no longer flattens relief it cannot judge (paintings) ->
 new seamless tiling (bigger tile from many patches), smoothing slider, rotate on the crop screen, twist in the 3D view
 
 ## Level guide (Level.kt, LevelView.kt)
@@ -161,6 +162,12 @@ Normals are calculated from the 16 bit height at 1, 2, 4 or 8 times the real slo
 slope: 8 bits round slopes under about 0.01 to flat, and glossy paint pebbles lean only about 0.01.
 Built with `-DMERGE_LOG`, the environment variable `SHINE=1` prints the measurements.
 First real scan (glossy white door): height range 3.5 mm -> 0.26 mm, flash spots and lamp reflections gone from the color.
+When the sweep confirms next to nothing (`share` under 0.4) it may be the sweep that cannot judge: a real painting's sharp
+color changes made it reject brush strokes and canvas weave, leaving flat maps and one false blob. `agreement` measures the
+photo slopes from each half of the positions and compares them (correlation, shapes of 4-64 half pixels). From 0.40 to 0.52
+the photos' own relief is taken back (and the sweep keeps shine and color). Painting 0.55; flat door, floors and macro
+scan -0.03 to 0.21; simulations either have high `share` or agree under 0.30. Those outputs are byte for byte unchanged.
+The painting's maps still show faint straight lines where photos meet.
 Simulated with room light and sweep, relief fine/mid/broad: matte 0.92/0.97/0.94, rough 0.30 0.68/0.88/0.91 (photos alone
 0.66/0.84/0.69). Weak spots: bumpy glossy surfaces read too rough (0.30 reads 0.55), relief is 0.4-0.7 of true depth, fine weave is weak.
 

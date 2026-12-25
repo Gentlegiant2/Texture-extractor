@@ -53,6 +53,8 @@ class ScanCamera(
     initial: ScanSetup,
     /** Shots from earlier in this scan, if the app was left and reopened. */
     earlier: List<Pair<Double, Double>>,
+    /** Off, the scan is lit by the room alone. */
+    flash: Boolean,
     private val listener: Listener,
 ) : SensorEventListener {
 
@@ -80,6 +82,12 @@ class ScanCamera(
         /** Tilted more than this, in degrees, no shot is taken by itself: too much would be out of focus. */
         private const val TILT_LIMIT = 15f
         private const val EXPOSURE_NS = 4_000_000L
+        /** Without the flash, the longest time a photo takes. Longer would blur in the hand. */
+        private const val HANDHELD_NS = 10_500_000L
+        /** A first photo with more of it burnt out than this has a glossy surface under it. */
+        private const val SHINY = 0.003
+        /** How often a first photo is taken again with less light. */
+        private const val MOST_DIMMING = 3
         private const val SWEEP = "sweep"
         private const val STREAM_NS = 33_333_333L    // The sweep streams 30 frames a second.
         private const val MIN_FREE_BYTES = 1_000_000_000L
@@ -100,7 +108,7 @@ class ScanCamera(
         val lit get() = result.request.tag == "lit"
     }
 
-    private class Burst(val manual: Boolean, val x: Double, val y: Double, val distance: Double?, val off: Level.Off?) {
+    private class Burst(val manual: Boolean, val x: Double, val y: Double, val distance: Double?, val off: Level.Off?, val frames: Int) {
         val images = HashMap<Long, Image>()
         val results = ArrayList<TotalCaptureResult>()
         var failed = 0
@@ -130,6 +138,12 @@ class ScanCamera(
     private val id = if (mode == ScanMode.CLOSE) findCloseLens() else "0"
     private val cc = manager.getCameraCharacteristics(id)
     private val strongest = if (Build.VERSION.SDK_INT >= 35) cc.get(CC.FLASH_TORCH_STRENGTH_MAX_LEVEL) ?: 1 else 1
+    /** The torch level the phone uses when none is asked for. */
+    private val usual = if (Build.VERSION.SDK_INT >= 35) cc.get(CC.FLASH_TORCH_STRENGTH_DEFAULT_LEVEL) ?: 1 else 1
+    /** A lower level chosen for a glossy surface. It stays for the whole scan. */
+    private var dimmed: Int? = null
+    private var dimming = 0             // How often the light was lowered.
+    private var flash = flash
     private val mainLens: String? = if (mode == ScanMode.CLOSE) null else findMainLens()
     private val focalPx = cc.get(CC.LENS_INTRINSIC_CALIBRATION)?.get(0)?.toDouble()?.takeIf { it > 0 }
         ?: if (mode == ScanMode.CLOSE) 1633.0 else 2829.0
@@ -177,6 +191,13 @@ class ScanCamera(
     private var firstLight = 0.0         // Exposure time x ISO as first locked.
     private val sharpness = ArrayList<Double>()
 
+    init {
+        try {
+            val before = JSONObject(File(dir, "scan.json").readText())
+            if (!before.isNull("torch_level")) dimmed = before.getInt("torch_level")
+        } catch (_: Exception) { }  // A new scan has no file yet.
+    }
+
     @Volatile var auto = true
     @Volatile private var tapped = false
 
@@ -187,8 +208,42 @@ class ScanCamera(
 
     /** Turns the light on. Higher up it has to compete with the room's, so it is turned up. */
     private fun CaptureRequest.Builder.lightUp() {
+        if (!flash) {
+            set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+            return
+        }
         set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
-        if (Build.VERSION.SDK_INT >= 35) boost(setup)?.let { set(CaptureRequest.FLASH_STRENGTH_LEVEL, it) }
+        if (Build.VERSION.SDK_INT >= 35) level()?.let { set(CaptureRequest.FLASH_STRENGTH_LEVEL, it) }
+    }
+
+    private fun level() = dimmed ?: boost(setup)
+
+    /** Switches the flash. Only before the first shot, because a scan never mixes the two. */
+    fun useFlash(on: Boolean) {
+        handler.post {
+            if (closed || on == flash || shots.isNotEmpty() || phase == Phase.BURST || phase == Phase.SAVING) return@post
+            flash = on
+            // The light is another one now, so everything chosen for it starts over.
+            exposure = 0L
+            firstLight = 0.0
+            dimmed = null
+            dimming = 0
+            val s = session ?: return@post
+            if (phase == Phase.FOCUSING) { guard { releaseFocus() }; phase = Phase.IDLE }
+            pauseUntil = SystemClock.elapsedRealtime() + 700
+            guard { s.setRepeatingRequest(previewRequest(null), previewCallback, handler) }
+        }
+    }
+
+    /** Lowers the light for a glossy surface: the torch where it has lower levels, otherwise the exposure. */
+    private fun dim() {
+        dimming++
+        val now = level() ?: usual
+        if (Build.VERSION.SDK_INT >= 35 && now > 1) {
+            dimmed = now / 2
+            guard { session?.setRepeatingRequest(previewRequest(null), previewCallback, handler) }
+            pauseUntil = SystemClock.elapsedRealtime() + 700
+        } else darken(4)
     }
 
     // ---- Shine sweep ----
@@ -223,7 +278,7 @@ class ScanCamera(
     fun sweep(on: Boolean) {
         handler.post {
             if (closed || on == (sweeping || sweepStarting)) return@post
-            if (on && (exposure == 0L || !dir.exists())) { listener.onSweepEnd(); return@post }
+            if (on && (!flash || exposure == 0L || !dir.exists())) { listener.onSweepEnd(); return@post }
             if (on) {
                 // Close up the frames are four times darker than the photos, so reflections are not blown out. Higher up
                 // the flash's reflection is far weaker and the frames can take more light. Blur also shrinks with
@@ -664,13 +719,21 @@ class ScanCamera(
         if (total / time < isoRange.lower) time = total / isoRange.lower
         exposure = timeRange.clamp(time.toLong())
         iso = isoRange.clamp((total / exposure).toInt())
+        // By the room's light alone, stay close to what the camera chose: its times don't flicker with the lamps.
+        // Halving them keeps that, and keeps the hand from blurring the picture.
+        if (!flash) {
+            var t = (r.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 10_000_000L).toDouble()
+            while (t > HANDHELD_NS && total / (t / 2) <= isoRange.upper) t /= 2
+            exposure = timeRange.clamp(t.toLong())
+            iso = isoRange.clamp((total / exposure).toInt())
+        }
         firstLight = exposure.toDouble() * iso
     }
 
-    /** Darkens the shots that follow, by ISO while it can go lower, then by time. Never below a third of the first. */
-    private fun darken() {
+    /** Darkens the shots that follow, by ISO while it can go lower, then by time. Never below a part of the first. */
+    private fun darken(part: Int = 3) {
         val light = exposure.toDouble() * iso * 0.7
-        if (firstLight == 0.0 || light < firstLight / 3) return
+        if (firstLight == 0.0 || light < firstLight / part) return
         val least = cc.get(CC.SENSOR_INFO_SENSITIVITY_RANGE)!!.lower
         if (light / exposure >= least) iso = (light / exposure).toInt()
         else {
@@ -699,7 +762,8 @@ class ScanCamera(
 
     private fun shoot(r: TotalCaptureResult) {
         if (exposure == 0L) lockExposure(r)
-        val b = Burst(focusManual, originX, originY, distance, off)
+        val lights = if (flash) DARK else 0
+        val b = Burst(focusManual, originX, originY, distance, off, LIT + lights)
         burst = b
         phase = Phase.BURST
 
@@ -707,7 +771,7 @@ class ScanCamera(
 
         val lit = raw("lit", CameraMetadata.FLASH_MODE_TORCH)
         val dark = raw("dark", CameraMetadata.FLASH_MODE_OFF)
-        session!!.captureBurst(List(LIT) { lit } + List(DARK) { dark }, object : CameraCaptureSession.CaptureCallback() {
+        session!!.captureBurst(List(LIT) { lit } + List(lights) { dark }, object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(s: CameraCaptureSession, q: CaptureRequest, res: TotalCaptureResult) {
                 b.results += res
                 finishIfComplete(b)
@@ -733,7 +797,7 @@ class ScanCamera(
     }
 
     private fun finishIfComplete(b: Burst) {
-        if (burst === b && b.results.size + b.failed >= LIT + DARK && b.images.size + b.failed >= LIT + DARK) finish(b)
+        if (burst === b && b.results.size + b.failed >= b.frames && b.images.size + b.failed >= b.frames) finish(b)
     }
 
     private fun finish(b: Burst) {
@@ -748,9 +812,12 @@ class ScanCamera(
         val typical = sharpness.sorted().let { if (it.size >= 3) it[it.size / 2] else null }
         val lens = JSONObject()
         if (number == 1) describeScan(lens)
+        // Only the first photo can change the light, so that all of a scan is lit the same.
+        val mayDim = flash && number == 1 && dimming < MOST_DIMMING &&
+            ((level() ?: usual) > 1 || exposure.toDouble() * iso * 0.7 >= firstLight / 4)
         saver.execute {
             val outcome = try {
-                save(b, frames, number, typical, if (number == 1) lens else null)
+                save(b, frames, number, typical, if (number == 1) lens else null, mayDim)
             } catch (e: Exception) {
                 // Leave no half-written position behind.
                 dir.listFiles { f -> f.name.startsWith("p%03d_".format(number)) }?.forEach { it.delete() }
@@ -763,12 +830,19 @@ class ScanCamera(
     }
 
     private class Outcome(val problem: String? = null, val sharpness: Double = 0.0, val clipped: Double = 0.0,
-                          val detail: Bitmap? = null, val roomy: Boolean = false)
+                          val detail: Bitmap? = null, val roomy: Boolean = false, val shiny: Boolean = false)
 
     private fun done(b: Burst, o: Outcome) {
         phase = Phase.IDLE
         pauseUntil = SystemClock.elapsedRealtime() + 300
         if (o.problem != null) { listener.onProblem(o.problem); return }
+        if (o.shiny) {
+            dim()
+            // A shot asked for by hand is taken again by itself.
+            if (b.manual) tapped = true
+            listener.onProblem("Glossy surface: less light, taking that again")
+            return
+        }
         sharpness += o.sharpness
         shots += b.x to b.y
         shotHere = true
@@ -777,7 +851,7 @@ class ScanCamera(
         lostSinceShot = false
         stirred = false
         // Pure white loses detail and color. The flash's reflection on a shiny surface is small, so react early.
-        if (o.clipped > 0.003) darken()
+        if (o.clipped > SHINY) darken()
         listener.onShot(ArrayList(shots), o.detail!!, o.roomy)
     }
 
@@ -785,7 +859,7 @@ class ScanCamera(
 
     private class Look(val brightness: Double, val clipped: Double, val sharpness: Double)
 
-    private fun save(b: Burst, frames: List<Frame>, number: Int, typical: Double?, lens: JSONObject?): Outcome {
+    private fun save(b: Burst, frames: List<Frame>, number: Int, typical: Double?, lens: JSONObject?, mayDim: Boolean): Outcome {
         val lit = frames.filter { it.lit }.map { it to look(it.image) }.sortedByDescending { it.second.sharpness }
         if (lit.isEmpty()) return Outcome(problem = "The camera dropped that shot. Try again")
         val best = lit.first().second
@@ -793,6 +867,9 @@ class ScanCamera(
         if (!b.manual && (blur > 2 || (typical != null && best.sharpness < typical * 0.3))) {
             return Outcome(problem = "Too blurry, skipped. Hold still, or tap to force a shot")
         }
+
+        // The flash's reflection burns a hole into a glossy surface. Nothing is saved, the shot is taken again dimmer.
+        if (mayDim && best.clipped > SHINY) return Outcome(shiny = true)
 
         if (!dir.exists() && !dir.mkdirs()) return Outcome(problem = "Could not create the scan folder")
         lens?.let { File(dir, "scan.json").writeText(it.toString(2)) }
@@ -830,7 +907,8 @@ class ScanCamera(
 
     private fun describeScan(o: JSONObject) {
         fun floats(v: FloatArray?) = JSONArray().also { a -> v?.forEach { a.put(it.toDouble()) } }
-        o.put("torch_level", boost(setup) ?: JSONObject.NULL).put("torch_max", strongest)
+        o.put("flash", flash).put("torch_level", level().takeIf { flash } ?: JSONObject.NULL).put("torch_max", strongest)
+            .put("torch_usual", usual)
         o.put("mode", mode.name).put("height_cm", setup.distance).put("camera", id).put("lens", mainLens ?: JSONObject.NULL)
             .put("width", rawSize.width).put("height", rawSize.height)
             .put("intrinsics", floats(cc.get(CC.LENS_INTRINSIC_CALIBRATION)))

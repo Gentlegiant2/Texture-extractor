@@ -262,9 +262,10 @@ class ResultActivity : Activity() {
             if (r.guessed) "Relief is only guessed. Scan at least 3 positions to measure it"
             else "Relief: about %.2f mm from lowest to highest".format(r.heightRangeMm),
         )
-        if (!r.guessed) lines += if (r.roughnessMeasured < 0.005) "Shine: ${shine(r)}, one value for the whole surface"
+        if (!r.flash) lines += "Scanned without flash: shine isn't measured, and the shape comes only from the angles of your shots"
+        else if (!r.guessed) lines += if (r.roughnessMeasured < 0.005) "Shine: ${shine(r)}, one value for the whole surface"
             else "Shine: %s, worked out from places that look alike. The flash's reflection passed over %.0f%% of the area".format(shine(r), r.roughnessMeasured * 100)
-        if (r.roomLight > 0.55) lines += "Room light was %.0f%% of the light, so ".format(r.roomLight * 100) +
+        if (r.flash && r.roomLight > 0.55) lines += "Room light was %.0f%% of the light, so ".format(r.roomLight * 100) +
             (when {
                 r.fromAngles >= 0.99 -> "shine is one value and the shape is measured from the angles of your shots. "
                 r.fromAngles > 0 -> "shine is evened out and the shape is partly measured from the angles of your shots. "
@@ -462,7 +463,7 @@ class ResultActivity : Activity() {
         val area = t.area()
         subtitle.text = "${area.width()} × ${area.height()} · " +
             (if (t.ai) "AI normals · " else if (r.guessed) "relief guessed" else "relief %.1f mm · ".format(r.heightRangeMm)) +
-            (if (r.guessed && !t.ai) "" else shine(r)) +
+            (if (!r.flash) "no flash" else if (r.guessed && !t.ai) "" else shine(r)) +
             (if (!r.newMethod && !t.ai) " · old method" else "") +
             (if (t.smooth > 0) " · smoothed" else "") +
             (if (t.tiled) " · seamless" else "")

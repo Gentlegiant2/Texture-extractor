@@ -88,6 +88,8 @@ class ScanResult(val dir: File, val tiled: Boolean = false, private val asMerged
     /** How much of the shape was measured from the shots' angles, because the room light drowned the flash. */
     val fromAngles = o.optDouble("shape_from_angles", 0.0)
     val whiteFromFlash = o.optBoolean("white_from_flash")
+    /** False for a scan lit by the room alone. */
+    val flash = o.optBoolean("flash", true)
     val positions = o.getInt("positions")
     val positionsUsed = o.getInt("positions_used")
     val frames = o.getInt("frames_used")

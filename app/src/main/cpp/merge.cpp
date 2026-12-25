@@ -515,6 +515,7 @@ struct Merger::Impl {
     double focalHalf = 1414;
     double refDistanceMm = 150;
     bool newMethod = true;
+    bool flash = true;                  // False: the photos were lit by the room alone.
     double color[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     std::vector<float> curve;
 
@@ -1383,7 +1384,13 @@ struct Merger::Impl {
                     sure.at(x, y) = s.bilinear(x / (float)NODE, y / (float)NODE);
                 }
             });
-            shading(used, pose, toPlane, gx, gy);
+            if (flash) shading(used, pose, toPlane, gx, gy);
+            else {
+                // Without the flash, brightness says nothing about slopes.
+                gx = Img(CW, CH);
+                gy = Img(CW, CH);
+                evenLight = Img(CW, CH, 1);
+            }
         } else {
             // Nothing to measure from. Darker usually means deeper, which at least looks believable.
             stats.mapsGuessed = true;
@@ -1403,7 +1410,7 @@ struct Merger::Impl {
         };
         calm();
         relief = integrate(gx, gy, broad, sure);
-        if (views.size() >= 3) {
+        if (views.size() >= 3 && flash) {
             measureRoughness(pose, toPlane);
             for (int pass = 0; pass < PASSES && shiny > 0.03; pass++) {
                 shading(used, pose, toPlane, gx, gy);
@@ -1411,7 +1418,10 @@ struct Merger::Impl {
                 relief = integrate(gx, gy, broad, sure);
                 measureRoughness(pose, toPlane);
             }
-        } else rough = Img(CW / 2, CH / 2, 0.8f);
+        } else {
+            rough = Img(CW / 2, CH / 2, 0.8f);
+            if (!flash) stats.roughness = 0.8;
+        }
         // Smoothed twice, so the correction itself adds no noise to the picture.
         evenLight = box(box(evenLight, 2), 2);
     }
@@ -3534,7 +3544,7 @@ struct Merger::Impl {
         const bool missing = std::fabs(white[0] - 1) < 0.03 && std::fabs(white[2] - 1) < 0.03;
         const bool haveTorch = torchWhite(r, torch);
         auto off = [](double a, double b) { return a > b * 1.6 || b > a * 1.6; };
-        if (haveTorch && (missing || off(white[0], torch[0]) || off(white[2], torch[2]))) {
+        if (haveTorch && flash && (missing || off(white[0], torch[0]) || off(white[2], torch[2]))) {
             std::copy_n(torch, 3, white);
             stats.whiteFromFlash = true;
         } else if (missing && mean[0] > 0 && mean[1] > 0 && mean[2] > 0) {
@@ -3862,11 +3872,12 @@ std::string Merger::prepare(const std::vector<Shot>& shots, const Lens& lens, co
     });
     if (cancelled) return "Stopped";
     m.judge();
-    m.stats.roomShare = m.roomShare(shots, sweep, heads);
+    m.flash = flash;
+    m.stats.roomShare = flash ? m.roomShare(shots, sweep, heads) : 1;
     m.flashTrust = (float)std::clamp((0.75 - m.stats.roomShare) / 0.25, 0.0, 1.0);
     m.newMethod = newMethod;
     if (newMethod && m.flashTrust > 0 && m.stats.roomShare > 0.05) m.flashMaps(shots, sweep, heads);
-    if (sweep.frames.size() >= 15) {
+    if (flash && sweep.frames.size() >= 15) {
         m.addSweep(shots, sweep, heads, spots, R, focalPx, cancelled, progress);
         if (cancelled) return "Stopped";
     }
@@ -3880,7 +3891,7 @@ std::string Merger::prepare(const std::vector<Shot>& shots, const Lens& lens, co
     progress = 480;
     if (!m.sources.empty()) m.measureFromSweep();
     if (cancelled) return "Stopped";
-    if (newMethod && m.flashTrust < 1) {
+    if ((newMethod || !flash) && m.flashTrust < 1) {
         progress = 485;
         m.shapeFromAngles(cancelled);
         if (cancelled) return "Stopped";

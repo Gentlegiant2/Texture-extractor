@@ -19,6 +19,8 @@ class NativeMerger {
     external fun extras(handle: Long, darks: Array<String>, darkNumbers: DoubleArray, sweep: String, sizes: IntArray, sweepNumbers: DoubleArray, exposures: DoubleArray)
     /** The way to measure the relief, see Merger::newMethod. Call it before prepare. */
     external fun method(handle: Long, newMethod: Boolean)
+    /** False for a scan lit by the room alone. Call it before prepare. */
+    external fun flash(handle: Long, used: Boolean)
     external fun stats(handle: Long): DoubleArray
     external fun maps(handle: Long, normal: Bitmap, height: ByteBuffer, rough: ByteBuffer): Boolean
     external fun render(handle: Long, merged: Boolean, bitmap: Bitmap): Boolean
@@ -171,6 +173,8 @@ object MergeJob {
         try {
             val newMethod = newMethod(d)
             merger.method(handle, newMethod)
+            val flash = lens.optBoolean("flash", true)
+            merger.flash(handle, flash)
             merger.extras(handle, darks.toTypedArray(), darkNumbers.toDoubleArray(), File(d, Sweep.FRAMES).path, sizes, sweepNumbers.toDoubleArray(), exposures.toDoubleArray())
             val error = merger.prepare(handle, files.toTypedArray(), positions.toIntArray(), places.toDoubleArray(), optics)
             if (error.isNotEmpty()) return error
@@ -217,7 +221,7 @@ object MergeJob {
                     .put("crop", JSONArray(s.slice(7..10).map { it.toInt() }))
                     .put("map_width", mapW).put("map_height", mapH)
                     .put("height_range_mm", s[13]).put("maps_guessed", s[14] > 0).put("mm_per_map_pixel", s[15])
-                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("sweep_used", s[19].toInt()).put("room_light", s[21]).put("shape_from_angles", s[22]).put("normal_strength", strength).put("new_method", newMethod).put("engine", ENGINE)
+                    .put("roughness", s[16]).put("roughness_measured", s[17]).put("lens_corrected", s[18] > 0).put("sweep_used", s[19].toInt()).put("room_light", s[21]).put("shape_from_angles", s[22]).put("normal_strength", strength).put("new_method", newMethod).put("flash", flash).put("engine", ENGINE)
                     .put("seconds", (SystemClock.elapsedRealtime() - started) / 1000).toString())
                 // The merged image goes last, because its presence means the result is complete.
                 if (!single.renameTo(File(d, SINGLE)) || !merged.renameTo(File(d, MERGED))) return "Could not save the merged image"

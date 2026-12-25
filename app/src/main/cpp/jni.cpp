@@ -26,6 +26,9 @@ Java_com_gentlegiant2_textureextractor_NativeMerger_progress(JNIEnv*, jobject, j
 extern "C" JNIEXPORT void JNICALL
 Java_com_gentlegiant2_textureextractor_NativeMerger_method(JNIEnv*, jobject, jlong h, jboolean newMethod) { get(h)->newMethod = newMethod; }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_gentlegiant2_textureextractor_NativeMerger_flash(JNIEnv*, jobject, jlong h, jboolean used) { get(h)->flash = used; }
+
 static std::string text(JNIEnv* env, jstring s) {
     const char* c = env->GetStringUTFChars(s, nullptr);
     std::string o = c ? c : "";

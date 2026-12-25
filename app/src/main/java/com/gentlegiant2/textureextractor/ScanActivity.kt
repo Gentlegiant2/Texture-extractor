@@ -67,6 +67,8 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
     private var sweepFrames = 0
     private lateinit var sweepTool: Tool
     private lateinit var autoButton: Button
+    private lateinit var flashButton: Button
+    private var flash = true
     private lateinit var shutter: View
     private val level = Level()
     private lateinit var levelView: LevelView
@@ -96,6 +98,12 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             camera?.auto = auto && heightSet
             showAuto()
         }
+        flashButton = pill("Flash", Ui.ACCENT, Ui.ON_ACCENT, 44, 22, 13f) {
+            flash = !flash
+            camera?.useFlash(flash)
+            showFlash()
+            showProgress()
+        }
         map = MapView(this, setup).apply {
             background = rounded(Ui.GLASS, dp(16))
             roundCorners(dp(16))
@@ -116,7 +124,12 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
             addView(FrameLayout(context).apply {
                 addView(status, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER_HORIZONTAL))
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(8); rightMargin = dp(8) })
-            addView(autoButton, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)))
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.END
+                addView(autoButton, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)))
+                addView(flashButton, LinearLayout.LayoutParams(WRAP_CONTENT, dp(44)).apply { topMargin = dp(8) })
+            })
             clearOfBars(bottom = false)
         }
         val frame = object : FrameLayout(this) {
@@ -233,6 +246,14 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         autoButton.stateDescription = if (auto) "On" else "Off"
     }
 
+    private fun showFlash() {
+        val ink = if (flash) Ui.ON_ACCENT else Ui.TEXT
+        flashButton.text = if (flash) "Flash" else "Flash off"
+        flashButton.setTextColor(ink)
+        flashButton.background = pressable(rounded(if (flash) Ui.ACCENT else Ui.GLASS, dp(22)), dp(22))
+        flashButton.stateDescription = if (flash) "On" else "Off"
+    }
+
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startCamera()
@@ -279,7 +300,7 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         if (camera != null || !resumed ||
             checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         try {
-            camera = ScanCamera(applicationContext, texture, dir, setup, shots, this).also {
+            camera = ScanCamera(applicationContext, texture, dir, setup, shots, flash, this).also {
                 it.auto = auto && heightSet
                 it.open()
             }
@@ -360,7 +381,9 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
 
     private fun showProgress() {
         map.show(shots)
-        sweepTool.usable(sweeping || shots.size >= 3)
+        sweepTool.usable(sweeping || (flash && shots.size >= 3))
+        // A scan is lit one way from start to finish.
+        flashButton.usable(shots.isEmpty())
         sweepTool.name(if (sweeping) "End sweep" else "Shine sweep")
         sweepTool.tint(if (sweeping) Ui.ACCENT else Ui.TEXT)
         shutter.usable(!sweeping)
@@ -381,11 +404,13 @@ class ScanActivity : Activity(), ScanCamera.Listener, TextureView.SurfaceTexture
         progress.progress = min(100, shots.size * 100 / Coverage.RECOMMENDED)
         hint.text = when {
             !heightSet -> "Hold the phone level and as high as you want to scan from, then tap Set height"
+            !flash && shots.size < 3 -> "No flash: the shape needs at least 3 shots from different places. Keep your shadow off the surface"
             roomy -> "The room light is much stronger than the flash, so shine can't be measured and fine detail suffers. Dim it or scan lower"
             else -> c.hint
         }
         val away = if (heightSet) "${setup.distance.toInt()} cm away" else "height not set"
-        caption.text = "${setup.mode.title}, $away · normals ${c.normals} · resolution ${c.resolution}" +
+        val relief = if (flash) "normals ${c.normals}" else "no flash"
+        caption.text = "${setup.mode.title}, $away · $relief · resolution ${c.resolution}" +
             if (sweepFrames > 0) "\nSweep saved: $sweepFrames frames, ${map.painted()}% of the area" else ""
     }
 

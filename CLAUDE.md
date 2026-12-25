@@ -29,7 +29,7 @@ seamless switch in the 3D view (0.12) -> chosen scan height, Normal and Macro na
 level guide, far scans in a lit room (0.16) -> New method and AI normals switches (0.17) ->
 shape from the shots' angles in a lit room, AI normals build on it, sturdier tracking ->
 roughness from look-alike spots, Grain detail switch, scans from up to 2 m ->
-Export material: Blender, Maya, Unity, glTF, MaterialX ->
+Export material: Blender, Maya, Unity, glTF, MaterialX -> Flash on/off switch, less light on glossy surfaces ->
 new seamless tiling (bigger tile from many patches), smoothing slider, rotate on the crop screen, twist in the 3D view
 
 ## Level guide (Level.kt, LevelView.kt)
@@ -181,6 +181,17 @@ Two finishes of the same color cannot be told apart and average. Color, height a
 ## Grain detail (Grain.kt, addGrain in shrink.h)
 A switch per scan on the result screen (a file `grain_on`). Writes `roughness_grain.png` beside the measured map: spots
 lighter than their surroundings in the color picture read rougher (wood pores, pits). It is a guess from color.
+
+## Flash switch and glossy surfaces (ScanCamera.kt)
+Flash on/off on the scan screen, fixed once the first shot is saved (`flash` in scan.json, on for every new scan). Off: no
+flash-off frames, no sweep, the camera's own exposure time halved until it is at most 10.5 ms (keeps lamps from
+flickering into the picture). The merge (`Merger::flash`) reads nothing from brightness: shape only from the shots' angles,
+roughness an even 0.8, the camera's white balance. Tested with a real scan's flash-off photos: color and tread shape came
+out nearly as with flash.
+Glossy: if the first photo has over 0.3% of its middle burnt out, nothing is saved, the light is lowered (torch level
+halved where the phone has lower levels, else a shorter exposure) and the shot is taken again, up to 3 times. The level
+stays for the whole scan (`torch_level`, `torch_usual`). This keeps the reflection from burning white; the reflection
+itself dims along with everything else. Not yet tried on the phone.
 
 ## Far scans
 Up to 2 m, for big areas where fine detail does not matter. The flash is about 150 times weaker at 1 m than at 8 cm, so

@@ -68,6 +68,9 @@ public:
     /** Set before prepare. The new way measures relief from the flash's own light (the flash-off photo taken away) and
      *  leaves it flat where the room drowns the flash. Off measures it as version 0.16 did. */
     bool newMethod = true;
+    /** Set before prepare. False for photos lit by the room alone: nothing is read from the light then, the shape comes
+     *  from the shots' angles and shine is left at one value. */
+    bool flash = true;
     /** Heights, in pixels, that best agree with these slopes (rise per pixel to the right and downwards), pulled towards
      *  flat by "sure". Only the AI normals use this from outside (ai.h). */
     static std::vector<float> integrateSlopes(std::vector<float> gx, std::vector<float> gy, int w, int h, float sure);
